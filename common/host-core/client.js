@@ -111,6 +111,8 @@ function sdDirEntry(e) {
   };
 }
 
+/** How long the link is left quiet after an SD abort (see sdAbortTransfer). */
+const SD_ABORT_QUIET_MS = 250;
 const TICKS_PER_MS = 32.768;
 const STEP_MS = 10000;
 
@@ -633,11 +635,6 @@ export class HostCoreShimmerClient {
 
   async sdListDir(path) {
     const entries = await this.session.sdListAll(path);
-    const base = path.replace(/\/+$/, "");
-    this._sdSizes ??= new Map();
-    for (const e of entries) {
-      if (!e.directory) this._sdSizes.set(`${base}/${e.name}`, e.size);
-    }
     return entries.map((e) => sdDirEntry(e));
   }
 
@@ -663,60 +660,129 @@ export class HostCoreShimmerClient {
     if (!r.complete) throw this._sdError(r, `the SD delete of ${path}`);
   }
 
+  /**
+   * Stops the download under way, once. The library sends SD_TRANSFER_ABORT
+   * for every call while a download is open, and goes READY on the window's
+   * closing frame without waiting for the abort's ACK. When that ACK comes
+   * after the frame, the next command takes it for its reply, fails the
+   * protocol, and the session ends. So the abort is sent once, and the link is
+   * left quiet for a moment afterwards, for that ACK to arrive while nothing
+   * is waiting and be dropped as unasked.
+   */
   async sdAbortTransfer() {
-    this.session.sdAbort();
+    const dl = this._sdDl;
+    if (!dl || dl.done) return;
+    await this._sdStopDownload(dl);
+  }
+
+  async _sdStopDownload(dl) {
+    if (!dl.aborting) {
+      dl.aborting = true;
+      this.session.sdAbort();
+    }
+    await dl.ended;
+    await new Promise((r) => setTimeout(r, SD_ABORT_QUIET_MS));
   }
 
   /**
-   * `windowLen` bytes of a file from `offset`. The library downloads from an
-   * offset to the file's end, so the window is that download stopped once it
-   * holds `windowLen` bytes: each window opens the transfer afresh, where the
-   * web SDK asks the firmware for one window at a time.
+   * `windowLen` bytes of a file from `offset`, as the web SDK reads a file one
+   * window at a time. The library downloads from an offset to the file's end
+   * instead, so one download serves consecutive windows of the same file: the
+   * bytes past a window wait for the next one. A window anywhere else stops
+   * the download under way and starts another from its offset.
    */
   async sdReadFileWindow(path, offset, windowLen, opts = {}) {
+    const signal = opts.signal;
+    if (signal?.aborted)
+      throw new DOMException("SD read aborted", "AbortError");
+    let dl = this._sdDl;
+    if (
+      dl &&
+      (dl.path !== path ||
+        dl.delivered !== offset ||
+        (dl.done && !dl.chunks.length))
+    ) {
+      if (!dl.done) await this._sdStopDownload(dl);
+      dl = null;
+    }
+    if (!dl) dl = this._sdStartDownload(path, offset);
     let got = 0;
-    let stopped = false;
-    /* A window that reaches the end of the file is let run to its end, not
-       aborted: an abort that crosses the download's own end is ACKed by a
-       device that has nothing left to stop, and the library, already READY,
-       leaves that ACK for the next command to take as its reply. The size is
-       the directory listing's, which every caller reads first. */
-    const size = this._sdSizes?.get(path.replace(/\/+/g, "/"));
-    const toEnd = size !== undefined && offset + windowLen >= size;
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      if (!toEnd) this.session.sdAbort();
-    };
-    const onAbort = () => stop();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const onAbort = () => dl.wake?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const r = await this.session.sdDownload(path, {
+      while (got < windowLen) {
+        if (signal?.aborted) {
+          await this._sdStopDownload(dl);
+          throw new DOMException("SD read aborted", "AbortError");
+        }
+        const chunk = dl.chunks[0];
+        if (chunk) {
+          const room = windowLen - got;
+          const part =
+            chunk.bytes.length > room
+              ? chunk.bytes.subarray(0, room)
+              : chunk.bytes;
+          opts.onBlock?.(part, chunk.at);
+          got += part.length;
+          dl.delivered += part.length;
+          if (part.length === chunk.bytes.length) dl.chunks.shift();
+          else
+            dl.chunks[0] = {
+              at: chunk.at + part.length,
+              bytes: chunk.bytes.subarray(part.length),
+            };
+          continue;
+        }
+        if (dl.done) break;
+        await new Promise((r) => (dl.wake = r));
+        dl.wake = null;
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    if (got === 0 && dl.done && dl.result && !dl.result.complete) {
+      throw this._sdError(dl.result, `the SD read of ${path}`);
+    }
+    return { status: 0, nextOffset: offset + got, bytesReceived: got };
+  }
+
+  _sdStartDownload(path, offset) {
+    const dl = {
+      path,
+      delivered: offset,
+      chunks: [],
+      done: false,
+      aborting: false,
+      result: null,
+      wake: null,
+      ended: null,
+    };
+    dl.ended = this.session
+      .sdDownload(path, {
         offset,
         onData: (at, bytes) => {
-          if (stopped) return;
-          const room = windowLen - got;
-          const part = bytes.length > room ? bytes.subarray(0, room) : bytes;
-          if (part.length) opts.onBlock?.(part, at);
-          got += part.length;
-          if (got >= windowLen) stop();
+          dl.chunks.push({ at, bytes });
+          dl.wake?.();
         },
+      })
+      .then(
+        (r) => {
+          dl.result = r;
+        },
+        (e) => {
+          dl.result = {
+            complete: false,
+            status: -1,
+            message: e?.message ?? String(e),
+          };
+        },
+      )
+      .finally(() => {
+        dl.done = true;
+        dl.wake?.();
       });
-      if (opts.signal?.aborted) {
-        throw this._sdError(
-          { message: "the SD read was aborted", status: -1 },
-          "",
-        );
-      }
-      // A download stopped here, once the window was full, is not complete
-      // to the library, and is to the caller.
-      if (!r.complete && got < windowLen && !(r.status === 0 && got > 0)) {
-        if (got === 0) throw this._sdError(r, `the SD read of ${path}`);
-      }
-      return { status: 0, nextOffset: offset + got, bytesReceived: got };
-    } finally {
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
+    this._sdDl = dl;
+    return dl;
   }
 
   // --- The factory test ------------------------------------------------------------------------
@@ -798,6 +864,9 @@ export class HostCoreShimmerClient {
       values,
       this.device?.name ?? "Shimmer3R",
     );
+    /* The library drops a frame whose checksum fails (and counts it in
+       crcFailures), so every sample it delivers on a checked link passed. */
+    oc.crcOk = this.session.protocol.crcMode > 0 ? true : null;
     if (this._meter) this._meter.frameBuilt(performance.now() - t0);
     cb(oc);
   }
