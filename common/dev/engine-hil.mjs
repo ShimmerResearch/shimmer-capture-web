@@ -47,11 +47,14 @@ const { values: opts } = parseArgs({
     },
     json: { type: "string" },
     "chooser-s": { type: "string", default: "40" },
+    // The page's mock sensor instead of a unit, with its URL options, e.g.
+    // --mock "rate=1024&sensors=0x0430E7": the same run with no hardware.
+    mock: { type: "string" },
   },
 });
-if (!opts.unit) {
+if (!opts.unit && opts.mock === undefined) {
   console.error(
-    "--unit <advertised name prefix> is required, e.g. Shimmer3R-5307",
+    "--unit <advertised name prefix> (e.g. Shimmer3R-5307) or --mock <options> is required",
   );
   process.exit(2);
 }
@@ -161,6 +164,9 @@ async function until(test, ms, what) {
 async function runEngine(engine) {
   const result = { engine, unit: opts.unit, errors: [] };
   const url = new URL(opts.base);
+  if (opts.mock !== undefined) {
+    url.search = new URLSearchParams(`mock=1&${opts.mock}`).toString();
+  }
   url.searchParams.set("engine", engine);
   await send("Page.navigate", { url: url.href });
   await until(
@@ -193,12 +199,17 @@ async function runEngine(engine) {
   listeners.add(onPrompt);
   const clicked = Date.now();
   try {
-    await click("btnBle");
-    await until(
-      async () => chosen !== null,
-      Number(opts["chooser-s"]) * 1000,
-      `${opts.unit} in the chooser (listed ${JSON.stringify(listed)})`,
-    );
+    if (opts.mock !== undefined) {
+      await click("btnMock");
+      chosen = { name: "mock", at: Date.now() };
+    } else {
+      await click("btnBle");
+      await until(
+        async () => chosen !== null,
+        Number(opts["chooser-s"]) * 1000,
+        `${opts.unit} in the chooser (listed ${JSON.stringify(listed)})`,
+      );
+    }
   } finally {
     listeners.delete(onPrompt);
   }

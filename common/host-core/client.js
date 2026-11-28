@@ -70,9 +70,6 @@ export const GAPS = Object.freeze({
       "a STATUS event does not say whether the firmware pushed it or the library's 5 s keep-alive read asked for it",
   },
   adapter: {
-    sdGetFreeSpace:
-      "the SD card panel is not mapped onto the library's SD calls yet",
-    sdListDirectory: "as above",
     applyExgPresetLive: "the ExG presets are not mapped yet",
     readExgConfig: "not mapped yet",
     writeExgConfig: "not mapped yet",
@@ -87,6 +84,32 @@ export const GAPS = Object.freeze({
     "writeExpansionBoard",
   ],
 });
+
+/** One of the library's SD entries as the web SDK's SdDirEntry: the FAT date
+ * and time fields from the modification time (which the library gives as the
+ * FAT fields read as UTC). */
+function sdDirEntry(e) {
+  const mtime = e.modifiedMs > 0 ? new Date(e.modifiedMs) : null;
+  const fdate = mtime
+    ? ((mtime.getUTCFullYear() - 1980) << 9) |
+      ((mtime.getUTCMonth() + 1) << 5) |
+      mtime.getUTCDate()
+    : 0;
+  const ftime = mtime
+    ? (mtime.getUTCHours() << 11) |
+      (mtime.getUTCMinutes() << 5) |
+      (mtime.getUTCSeconds() >> 1)
+    : 0;
+  return {
+    name: e.name,
+    isDir: e.directory,
+    nameTruncated: e.nameTruncated,
+    size: e.size,
+    fdate,
+    ftime,
+    mtime,
+  };
+}
 
 const TICKS_PER_MS = 32.768;
 const STEP_MS = 10000;
@@ -441,6 +464,38 @@ export class HostCoreShimmerClient {
     return m.bytes.slice();
   }
 
+  /** `data` put into the configuration at `address` and written as a whole
+   * configuration write is (the library's writeConfigurationMemory). */
+  async writeInfoMem(address, data) {
+    const { EventType } = this._api;
+    const r = await this._step(
+      () =>
+        this._waitForEvent(
+          EventType.CONFIGURATION_RESULT,
+          "the configuration write",
+        ),
+      () => this.session.protocol.writeConfigurationMemory(address, data),
+    );
+    this._framesFor = null;
+    if (r.values?.[0] === 0)
+      throw new Error(r.message || "the configuration write was not complete");
+  }
+
+  /** `length` bytes of the configuration memory from `address`, read from the
+   * device (GET_INFOMEM), as the raw byte log's long-reply check reads them. */
+  async readInfoMem(address, length) {
+    const { EventType } = this._api;
+    const r = await this._step(
+      () =>
+        this._waitForEvent(EventType.COMMAND_RESULT, "the configuration read"),
+      () => this.session.protocol.readConfigurationMemory(address, length),
+    );
+    const m = this.session.protocol.memoryRead;
+    if (r.values?.[0] === 0 || !m)
+      throw new Error(r.message || "the configuration read failed");
+    return m.bytes.slice();
+  }
+
   async writeInfoMemBytes(bytes) {
     const r = await this.session.writeConfiguration(bytes);
     this._framesFor = null;
@@ -557,8 +612,111 @@ export class HostCoreShimmerClient {
     return id.hardwareVersion === 10 && v >= ((1 << 16) | (1 << 8) | 11);
   }
 
+  /* The SD card over Bluetooth, as the SD panel and the web SDK's tree helpers
+     (enumerateSdTree, downloadSdTree) call it, on the library's SD calls. A
+     call the library reports as not complete throws the web SDK's
+     SdTransferError with the firmware's status, which the panel reads. */
+
+  _sdError(r, what) {
+    const msg = r.message || `${what} was not complete`;
+    const Err = this._sdk.SdTransferError;
+    return typeof Err === "function"
+      ? new Err(msg, r.status ?? -1)
+      : new Error(msg);
+  }
+
   async sdGetFreeSpace() {
-    throw gap("sdGetFreeSpace", GAPS.adapter.sdGetFreeSpace);
+    const r = await this.session.sdFreeSpace();
+    if (!r.complete) throw this._sdError(r, "the SD free space");
+    return { freeKB: r.figures[0], totalKB: r.figures[1] };
+  }
+
+  async sdListDir(path) {
+    const entries = await this.session.sdListAll(path);
+    const base = path.replace(/\/+$/, "");
+    this._sdSizes ??= new Map();
+    for (const e of entries) {
+      if (!e.directory) this._sdSizes.set(`${base}/${e.name}`, e.size);
+    }
+    return entries.map((e) => sdDirEntry(e));
+  }
+
+  async sdStatFile(path) {
+    const r = await this.session.sdFileInfo(path);
+    if (!r.complete) throw this._sdError(r, `the SD stat of ${path}`);
+    const e = r.entries[0];
+    if (e) {
+      const { size, isDir, fdate, ftime, mtime } = sdDirEntry(e);
+      return { size, isDir, fdate, ftime, mtime };
+    }
+    return {
+      size: r.figures[0] ?? 0,
+      isDir: false,
+      fdate: 0,
+      ftime: 0,
+      mtime: null,
+    };
+  }
+
+  async sdDeletePath(path) {
+    const r = await this.session.sdDelete(path);
+    if (!r.complete) throw this._sdError(r, `the SD delete of ${path}`);
+  }
+
+  async sdAbortTransfer() {
+    this.session.sdAbort();
+  }
+
+  /**
+   * `windowLen` bytes of a file from `offset`. The library downloads from an
+   * offset to the file's end, so the window is that download stopped once it
+   * holds `windowLen` bytes: each window opens the transfer afresh, where the
+   * web SDK asks the firmware for one window at a time.
+   */
+  async sdReadFileWindow(path, offset, windowLen, opts = {}) {
+    let got = 0;
+    let stopped = false;
+    /* A window that reaches the end of the file is let run to its end, not
+       aborted: an abort that crosses the download's own end is ACKed by a
+       device that has nothing left to stop, and the library, already READY,
+       leaves that ACK for the next command to take as its reply. The size is
+       the directory listing's, which every caller reads first. */
+    const size = this._sdSizes?.get(path.replace(/\/+/g, "/"));
+    const toEnd = size !== undefined && offset + windowLen >= size;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (!toEnd) this.session.sdAbort();
+    };
+    const onAbort = () => stop();
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const r = await this.session.sdDownload(path, {
+        offset,
+        onData: (at, bytes) => {
+          if (stopped) return;
+          const room = windowLen - got;
+          const part = bytes.length > room ? bytes.subarray(0, room) : bytes;
+          if (part.length) opts.onBlock?.(part, at);
+          got += part.length;
+          if (got >= windowLen) stop();
+        },
+      });
+      if (opts.signal?.aborted) {
+        throw this._sdError(
+          { message: "the SD read was aborted", status: -1 },
+          "",
+        );
+      }
+      // A download stopped here, once the window was full, is not complete
+      // to the library, and is to the caller.
+      if (!r.complete && got < windowLen && !(r.status === 0 && got > 0)) {
+        if (got === 0) throw this._sdError(r, `the SD read of ${path}`);
+      }
+      return { status: 0, nextOffset: offset + got, bytesReceived: got };
+    } finally {
+      opts.signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   // --- The factory test ------------------------------------------------------------------------
