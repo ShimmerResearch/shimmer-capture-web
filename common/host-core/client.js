@@ -300,7 +300,9 @@ export class HostCoreShimmerClient {
       channelIds: [],
       schema: {
         fields: fb.schemaFields,
-        frameBytes: packet ? Number(packet[1]) : 0,
+        // The library's packet size leaves out the 0x00 header byte, which
+        // the web SDK's frame size (the stats strip's throughput) counts.
+        frameBytes: packet ? Number(packet[1]) + 1 : 0,
         enabledSensors,
       },
       bytes: new Uint8Array(0),
