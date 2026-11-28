@@ -237,10 +237,14 @@ export class HostCoreShimmerClient {
     return this.session?.macAddress ?? "";
   }
 
+  /** The board's SR identity from the handshake; null for an id page that is
+   * erased (0xFF) or all zero, which is no board, as the web SDK reads it. */
   async readSrBoard() {
     const id = this._identity();
+    const b = id.expansionBoardId;
+    if (b === 0 || b === 0xff) return null;
     return {
-      boardId: id.expansionBoardId,
+      boardId: b,
       boardRev: id.expansionBoardRevision,
       specialRev: id.expansionBoardSpecial,
     };
