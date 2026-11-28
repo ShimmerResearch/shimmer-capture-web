@@ -13,3 +13,7 @@
 # port into a pull request three times, because `git add -A` cannot tell an
 # untracked local file from a new one that belongs.
 .vscode/settings.json
+
+# DEV-1602: shimmer-host-core's build, synced by sync-host-core.ps1. The library
+# is private and this repository is public: never commit it.
+vendor/logandstream/

@@ -591,6 +591,12 @@
         <span class="pill" id="sdkPill" title="Vendored shimmer-web-sdk build"
           >SDK …</span
         >
+        <span
+          class="pill"
+          id="enginePill"
+          title="The engine behind the page. ?engine=core runs it on shimmer-host-core (DEV-1602)"
+          >engine …</span
+        >
         <!-- Glyph, aria-label and tooltip all come from initThemeToggle, so
              the two apps say the same thing in the same words. -->
         <button id="themeBtn" type="button"></button>
@@ -1130,6 +1136,9 @@
             <button id="btnClearPlots" type="button">Clear plots</button>
           </div>
           <div id="stats"></div>
+          <!-- DEV-1602: what the engine costs the main thread, measured the
+               same way for the web SDK and for shimmer-host-core. -->
+          <div id="engineStats" class="muted" style="font-size: 12px"></div>
         </div>
 
         <div class="card">
@@ -1431,6 +1440,18 @@
                predates one of these exports then degrades to a warning instead of
                breaking the page's import. */
       import * as sdk from "./vendor/shimmer-web-sdk.esm.js";
+      /* DEV-1602: ?engine=core puts shimmer-host-core's library under this page
+               in place of the web SDK's client. The library itself is loaded on
+               demand (load.js), so a page on the web SDK never fetches it. */
+      import { engineFromUrl, loadHostCore } from "./common/host-core/load.js";
+      import {
+        HostCoreShimmerClient,
+        hostCoreGaps,
+      } from "./common/host-core/client.js";
+      import {
+        createEngineMeter,
+        formatEngineSnapshot,
+      } from "./common/engine-meter.js";
 
       // =====================================================================
       // Constants
@@ -1633,6 +1654,99 @@
         : "SDK (unknown build)";
 
       // =====================================================================
+      // The engine (DEV-1602)
+      // =====================================================================
+
+      /**
+       * The engine behind the Bluetooth links: the web SDK's Shimmer3RClient,
+       * or, with ?engine=core, shimmer-host-core's library through
+       * `HostCoreShimmerClient`. USB stays on the web SDK's dock client either
+       * way, for now.
+       *
+       * A library that will not load leaves the page on the web SDK, saying
+       * so, rather than leaving it with no engine at all.
+       */
+      let engine = engineFromUrl();
+      let hostCore = null;
+      if (engine === "core") {
+        try {
+          hostCore = await loadHostCore();
+          log.log(
+            `engine: shimmer-host-core (${hostCore.source?.commit ?? "unknown commit"}), ` +
+              `${(hostCore.wasmBytes / 1024).toFixed(0)} KiB of WebAssembly loaded in ${hostCore.loadMs.toFixed(0)} ms`,
+          );
+        } catch (err) {
+          engine = "sdk";
+          log.error(
+            `engine: shimmer-host-core did not load, so the page runs on the web SDK — ${err?.message ?? err}`,
+          );
+        }
+      }
+      const meter = createEngineMeter(
+        engine === "core" ? "host-core" : "web SDK",
+      );
+      $("enginePill").textContent =
+        engine === "core"
+          ? `engine host-core${hostCore?.source?.commit ? ` ${String(hostCore.source.commit).slice(0, 7)}` : ""}`
+          : "engine web SDK";
+      if (engine === "core") $("enginePill").classList.add("good");
+      window.__engine = engine;
+      window.__hostCoreGaps = hostCoreGaps;
+      /* For a harness driving the page over CDP (common/dev/engine-hil.mjs):
+               the live client, on either engine. Defined once `client` exists,
+               below. */
+      Object.defineProperty(window, "__captureClient", {
+        get: () => client,
+        configurable: true,
+      });
+
+      /**
+       * The client for a Bluetooth link (BLE, Classic, the mock), on the
+       * engine chosen.
+       *
+       * @param {object} transport the tapped transport
+       * @param {string} description the link, for the library
+       */
+      function makeRadioClient(transport, description) {
+        if (engine === "core") {
+          return new HostCoreShimmerClient({
+            transport,
+            core: hostCore,
+            sdk,
+            meter,
+            description,
+          });
+        }
+        return new sdk.Shimmer3RClient({ debug: false, transport });
+      }
+
+      /** The engine's figures, once a second while streaming. */
+      let engineTimer = null;
+      function startEngineReadout() {
+        meter.reset();
+        clearInterval(engineTimer);
+        engineTimer = setInterval(() => {
+          $("engineStats").textContent = formatEngineSnapshot(meter.snapshot());
+        }, 1000);
+      }
+      function stopEngineReadout() {
+        clearInterval(engineTimer);
+        engineTimer = null;
+        const s = meter.snapshot();
+        $("engineStats").textContent = formatEngineSnapshot(s);
+        if (s.total.samples)
+          log.log(`engine figures: ${formatEngineSnapshot(s)}`);
+        if (engine === "core") {
+          const gaps = hostCoreGaps();
+          if (gaps.length) {
+            log.warn(
+              `host-core engine gaps met so far: ${gaps.map((g) => `${g.member} (${g.count}×)`).join(", ")}`,
+            );
+          }
+        }
+      }
+
+      // =====================================================================
       // Raw byte tap
       // =====================================================================
 
@@ -1658,7 +1772,9 @@
           enabled: $("chkRawBytes").checked,
           includeDataPackets: $("chkRawData").checked,
         });
-        return tap;
+        /* Outside the tap, so the meter times what the engine and the page do
+           with each chunk, not the tap's own logging (DEV-1602). */
+        return meter.wrapTransport(tap);
       }
 
       /**
@@ -6129,7 +6245,10 @@
         lastFrameTs = null;
         lastFrameX = null;
 
-        client.onStreamFrame = onFrame;
+        /* Timed, so the engine's share of each chunk can be told from the
+                 page's own (DEV-1602). */
+        client.onStreamFrame = meter.wrapFrameHandler(onFrame);
+        startEngineReadout();
         const statedBefore = statusStatements;
         try {
           await withDevice(
@@ -6198,6 +6317,7 @@
         // The last throttled render can be 500 ms stale, so paint the final
         // numbers rather than leaving whatever it left behind.
         stats.render();
+        stopEngineReadout();
         if (recorder.active) await stopRecording();
         // Same reasoning as the start: only what the command changed, and the
         // page's own belief until something reads it back. Audio recording
@@ -6583,7 +6703,7 @@
             }
             const transport = tapTransport(raw);
             return {
-              client: new sdk.Shimmer3RClient({ debug: false, transport }),
+              client: makeRadioClient(transport, "BLE"),
               transport,
             };
           },
@@ -6603,7 +6723,7 @@
               }),
             );
             return {
-              client: new sdk.Shimmer3RClient({ debug: false, transport }),
+              client: makeRadioClient(transport, "Classic"),
               transport,
             };
           },
@@ -7388,6 +7508,7 @@
         }
         plot.pause();
         stats.render();
+        if (engineTimer) stopEngineReadout();
         /* Read before the reset below, which tells the update panel the link
                  has gone. */
         const updateRestart = btUpdate.restartExpected;
@@ -8026,15 +8147,14 @@
                    apart from the console: shadowing a method on it is how the
                    "this link cannot do X" paths get exercised without owning the
                    hardware that cannot do X. */
-          const mockClient = new sdk.Shimmer3RClient({
-            debug: false,
-            /* Tapped like every real link, so the raw byte log can be
-                     exercised with no hardware on the desk. `window.mockTransport`
-                     stays the RAW mock deliberately: its `writes`, `sdCard` and
-                     `eeprom` are what a developer (and the test harness) reaches
-                     for, and reading them through the tap would prove nothing. */
-            transport: tapTransport(transport),
-          });
+          /* Tapped like every real link, so the raw byte log can be
+                   exercised with no hardware on the desk. `window.mockTransport`
+                   stays the RAW mock deliberately: its `writes`, `sdCard` and
+                   `eeprom` are what a developer (and the test harness) reaches
+                   for, and reading them through the tap would prove nothing.
+                   On the engine chosen, so ?mock=1&engine=core runs
+                   shimmer-host-core against the same mock (DEV-1602). */
+          const mockClient = makeRadioClient(tapTransport(transport), "Mock");
           window.mockClient = mockClient;
           /* The mock link is not Web Bluetooth, so the SDK's own module update
                    refuses it. Swapped for one that drives a scripted OTA service end

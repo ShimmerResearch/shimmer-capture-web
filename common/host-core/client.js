@@ -1,0 +1,713 @@
+/**
+ * The web SDK's `Shimmer3RClient`, as far as this page calls it, on
+ * shimmer-host-core's library (DEV-1602).
+ *
+ * The page talks to one object with the client's surface: `connect`,
+ * `inquiry`, `getStatus`, `startStreaming`, `onStreamFrame` and the rest. This
+ * is that object with shimmer-host-core's `ShimmerSession` behind it: the
+ * protocol, the handshake, the decoding and the calibration are the
+ * library's, built as WebAssembly; the transport is still the web SDK's (see
+ * `transport-link.js`).
+ *
+ * Three kinds of member:
+ *
+ *  - **Mapped:** the library does it, and this translates the call and the
+ *    answer. Several of the page's reads (versions, MAC, board, battery,
+ *    status, configuration) are answered from the library's handshake, which
+ *    has already read them, rather than asked of the device again.
+ *  - **Through the session's internals:** the protocol has the call
+ *    (`setCrcMode`, `startStreamingAndLogging`, memory by address, the SR
+ *    number) but `ShimmerSession` has no promise for it, so this drives the
+ *    session's own `step` with the result it waits for. Each is a gap in the
+ *    TypeScript binding's session, listed in `GAPS.session`.
+ *  - **Gaps:** nothing in the library, or nothing this adapter maps yet. They
+ *    throw a `HostCoreGapError` saying so, and are counted in
+ *    `hostCoreGaps()`, so the page shows what does not work rather than
+ *    quietly doing something else.
+ */
+
+import { TransportLink } from "./transport-link.js";
+import { createFrameBuilder } from "./frames.js";
+
+export class HostCoreGapError extends Error {
+  constructor(member, why) {
+    super(`host-core engine: ${member} is not covered yet — ${why}`);
+    this.name = "HostCoreGapError";
+    this.member = member;
+  }
+}
+
+/** Every gap met this page load: member -> {why, count}. */
+const metGaps = new Map();
+
+/** What the adapter has met that it could not do, for the page and for tests. */
+export function hostCoreGaps() {
+  return [...metGaps.entries()].map(([member, g]) => ({ member, ...g }));
+}
+
+function gap(member, why) {
+  const g = metGaps.get(member) ?? { why, count: 0 };
+  g.count++;
+  metGaps.set(member, g);
+  return new HostCoreGapError(member, why);
+}
+
+/** The members this adapter leaves as gaps, and why: listed so they can be
+ * reported before anything calls them. */
+export const GAPS = Object.freeze({
+  library: {
+    readCalibDump:
+      "the C ABI on main reads the calibrations (parsed) but not the dump's bytes",
+    writeCalibDump:
+      "the C ABI on main writes one sensor's calibration, not a dump",
+    updateBtModuleFirmware:
+      "the IF820 update needs the module's GATT service through the link; this adapter's link does not reach it yet",
+    setRtcTime:
+      "the library sets the device's clock to this host's now, not to a given time",
+    "status bytes":
+      "the library reports the status's flags, not the bytes they came from (the page logs them)",
+    "status pushed":
+      "a STATUS event does not say whether the firmware pushed it or the library's 5 s keep-alive read asked for it",
+  },
+  adapter: {
+    sdGetFreeSpace:
+      "the SD card panel is not mapped onto the library's SD calls yet",
+    sdListDirectory: "as above",
+    applyExgPresetLive: "the ExG presets are not mapped yet",
+    readExgConfig: "not mapped yet",
+    writeExgConfig: "not mapped yet",
+  },
+  session: [
+    "setCrcMode",
+    "startStreamingAndLogging",
+    "stopStreamingAndLogging",
+    "readConfigurationMemory",
+    "readExpansionBoardMemory",
+    "writeExpansionBoardMemory",
+    "writeExpansionBoard",
+  ],
+});
+
+const TICKS_PER_MS = 32.768;
+const STEP_MS = 10000;
+
+/** The web SDK's charging-status names, by the status byte's top bits. */
+function chargingStatusName(byte) {
+  switch (byte & 0xc0) {
+    case 0xc0:
+      return "SUSPENDED";
+    case 0x40:
+      return "FULLY_CHARGED";
+    case 0x80:
+      return "CHARGING";
+    default:
+      return "BAD_BATTERY";
+  }
+}
+
+export class HostCoreShimmerClient {
+  /**
+   * @param {object} opts
+   * @param {object} opts.transport the web SDK transport, tapped
+   * @param {object} opts.core what `loadHostCore()` resolves with
+   * @param {object} opts.sdk the web SDK namespace, for its display helpers
+   * @param {object} [opts.meter] the engine meter (`engine-meter.js`)
+   * @param {string} [opts.description] the link, for the library: "BLE", "Classic"
+   */
+  constructor(opts) {
+    this.transport = opts.transport;
+    this._core = opts.core;
+    this._api = opts.core.api;
+    this._sdk = opts.sdk ?? {};
+    this._meter = opts.meter ?? null;
+    this._description = opts.description ?? "BLE";
+    this.session = null;
+    this.engine = "host-core";
+
+    // Callback slots, as own properties: connect-ui tells a callback slot
+    // from a subscribe method by own-property.
+    this.onStatus = null;
+    this.onDisconnect = null;
+    this.onStreamFrame = null;
+    this.onDeviceStatus = null;
+    this.onEventRecord = null;
+    this.onInquiry = null;
+    this.onExpPowerChanged = null;
+    this.onFactoryTestStateChange = null;
+
+    this._frames = null;
+    this._framesFor = null;
+    this._statusReads = 0;
+    this._configFresh = false;
+    this._factoryTest = null;
+    this._closing = false;
+  }
+
+  // --- The link --------------------------------------------------------------------------------
+
+  get device() {
+    return this.transport?.device ?? null;
+  }
+
+  get generation() {
+    return this.session?.deviceIdentity?.hardwareVersion === 3
+      ? "shimmer3"
+      : "shimmer3r";
+  }
+
+  get samplingRateHz() {
+    return this.session?.samplingRate ?? 0;
+  }
+
+  async connect() {
+    const { ShimmerSession } = this._api;
+    const link = new TransportLink(this.transport, {
+      description: this._description,
+    });
+    this.session = new ShimmerSession(this._core.lib, link, {
+      onEvent: (e) => this._onEvent(e),
+      onSample: (values) => this._onSample(values),
+      onEnded: (reason) => this._onEnded(reason),
+    });
+    this._status("connecting (host-core engine)…");
+    const t0 = performance.now();
+    await this.session.start();
+    this._handshakeMs = performance.now() - t0;
+    this._configFresh = true;
+    this._status(
+      `host-core handshake ${this._handshakeMs.toFixed(0)} ms: ${this.session.identity}`,
+    );
+  }
+
+  async disconnect() {
+    this._closing = true;
+    const s = this.session;
+    if (!s) return;
+    await s.close();
+    this._status("Disconnected");
+  }
+
+  // --- Identity, answered from the handshake ----------------------------------------------------
+
+  /** How long the library's handshake took, ms. */
+  get handshakeMs() {
+    return this._handshakeMs ?? null;
+  }
+
+  async readFwVersion() {
+    const id = this._identity();
+    return {
+      fwId: id.firmwareIdentifier,
+      major: id.firmwareMajor,
+      minor: id.firmwareMinor,
+      patch: id.firmwareInternal,
+    };
+  }
+
+  async readDeviceVersion() {
+    return { hardwareVersion: this._identity().hardwareVersion };
+  }
+
+  async getMacAddress() {
+    return this.session?.macAddress ?? "";
+  }
+
+  async readSrBoard() {
+    const id = this._identity();
+    return {
+      boardId: id.expansionBoardId,
+      boardRev: id.expansionBoardRevision,
+      specialRev: id.expansionBoardSpecial,
+    };
+  }
+
+  async readBtModuleVersion() {
+    const text = (await this.session.readBluetoothModuleVersion()).trim();
+    return this._sdk.parseBluetoothModuleVersion
+      ? this._sdk.parseBluetoothModuleVersion(text)
+      : { raw: text, label: text };
+  }
+
+  async identify() {
+    const fw = await this.readFwVersion();
+    const hw = await this.readDeviceVersion();
+    return { ...fw, ...hw };
+  }
+
+  /** The pressure sensor's coefficients are read by the library's handshake. */
+  async readPressureCalibration() {
+    const ch = this.session.channels.find((c) => /^Pressure_/.test(c.name));
+    if (!ch) return null;
+    return {
+      sensor: ch.name.replace(/^Pressure_/, ""),
+      calibrated: true,
+      source: "read by the library's handshake",
+    };
+  }
+
+  get calibrationInfo() {
+    return null;
+  }
+
+  get timelineState() {
+    return { anchor: "least arrival delay (host-core adapter)" };
+  }
+
+  // --- The stream ------------------------------------------------------------------------------
+
+  async inquiry() {
+    const s = this.session;
+    const fb = this._frameBuilder();
+    const packet = /packet size (\d+)/.exec(s.identity ?? "");
+    const cfg = s.configuration;
+    const enabledSensors =
+      cfg.length > 5 ? cfg[3] | (cfg[4] << 8) | (cfg[5] << 16) : 0;
+    const info = {
+      opcode: 0x02,
+      adcRaw: 0,
+      samplingRateHz: s.samplingRate,
+      numChannels: fb.schemaFields.length,
+      bufferSize: 1,
+      channelIds: [],
+      schema: {
+        fields: fb.schemaFields,
+        frameBytes: packet ? Number(packet[1]) : 0,
+        enabledSensors,
+      },
+      bytes: new Uint8Array(0),
+    };
+    this.onInquiry?.(info);
+    return info;
+  }
+
+  async startStreaming() {
+    this._frameBuilder().resetTimeline();
+    await this.session.startStreaming();
+  }
+
+  async stopStreaming() {
+    await this.session.stopStreaming();
+  }
+
+  async startStreamingAndLogging() {
+    this._frameBuilder().resetTimeline();
+    const { State } = this._api;
+    await this._step(
+      () =>
+        this._waitForState([State.STREAMING], "the stream and log to start"),
+      () => this.session.protocol.startStreamingAndLogging(),
+    );
+  }
+
+  async stopStreamingAndLogging() {
+    const { State } = this._api;
+    await this._step(
+      () => this._waitForState([State.READY], "the stream and log to stop"),
+      () => this.session.protocol.stopStreamingAndLogging(),
+    );
+  }
+
+  async startLogging() {
+    const r = await this.session.startLogging();
+    if (!r.complete)
+      throw new Error(r.message || "the device refused the log start");
+  }
+
+  async stopLogging() {
+    const r = await this.session.stopLogging();
+    if (!r.complete)
+      throw new Error(r.message || "the device refused the log stop");
+  }
+
+  get crcMode() {
+    return this.session?.protocol.crcMode ?? 0;
+  }
+
+  get crcFailures() {
+    return this.session?.protocol.crcFailures ?? 0;
+  }
+
+  async setCrcMode(mode) {
+    const { EventType } = this._api;
+    const r = await this._step(
+      () => this._waitForEvent(EventType.COMMAND_RESULT, "the link CRC"),
+      () => this.session.protocol.setCrcMode(mode),
+    );
+    if (r.values?.[0] === 0)
+      throw new Error(r.message || "the CRC mode was refused");
+  }
+
+  async runDataRateTest(durationMs = 5000, onProgress) {
+    const { EventType } = this._api;
+    const off = this._listen((e) => {
+      if (e.type === EventType.DATA_RATE_PROGRESS) {
+        onProgress?.(e.dataRate.bytes, e.dataRate.elapsedMs);
+      }
+    });
+    try {
+      const r = await this.session.dataRateTest(durationMs);
+      return {
+        bytesReceived: r.bytes,
+        durationMs: r.elapsedMs,
+        kBps: r.kibPerS,
+        missingPackets: r.missingPackets,
+        droppedBytes: r.droppedBytes,
+        message: r.message,
+      };
+    } finally {
+      off();
+    }
+  }
+
+  // --- Status and battery ----------------------------------------------------------------------
+
+  async getStatus() {
+    this._statusReads++;
+    try {
+      const st = await this.session.readStatus();
+      return { ...st, raw: this._noStatusBytes() };
+    } finally {
+      this._statusReads--;
+    }
+  }
+
+  /* The library reports the status's flags, not its bytes, which the page
+     logs: an empty array, and the gap counted, rather than bytes made up from
+     the flags. */
+  _noStatusBytes() {
+    gap("status bytes", GAPS.library["status bytes"]);
+    return new Uint8Array(0);
+  }
+
+  async getBattery() {
+    const b = await this.session.readBattery();
+    return {
+      adcValue: null,
+      voltage: b.volts,
+      percentage: b.percent,
+      chargingStatusRaw: b.chargerStatus,
+      chargingStatus: chargingStatusName(b.chargerStatus),
+    };
+  }
+
+  async toggleLed() {
+    const r = await this.session.toggleLed();
+    if (!r.complete)
+      throw new Error(r.message || "the LED toggle was not acknowledged");
+  }
+
+  async setRedLed(on) {
+    const st = await this.getStatus();
+    if (!!st.redLedOn !== !!on) await this.toggleLed();
+  }
+
+  // --- The clock -------------------------------------------------------------------------------
+
+  async getRtcTime() {
+    const unixMs = await this.session.readRealTimeClock();
+    return { ticks: BigInt(Math.round(unixMs * TICKS_PER_MS)), unixMs };
+  }
+
+  async setRtcTime(unixMs) {
+    if (Math.abs(unixMs - Date.now()) > 1000) {
+      throw gap("setRtcTime", GAPS.library.setRtcTime);
+    }
+    await this.session.setRealTimeClock();
+  }
+
+  async writeRtcFromHostTime() {
+    await this.session.setRealTimeClock();
+  }
+
+  // --- The configuration -----------------------------------------------------------------------
+
+  async readInfoMemBytes() {
+    /* The handshake read the whole configuration moments ago: the first read
+       after it is answered from that, the rest are read from the device. */
+    if (this._configFresh) {
+      this._configFresh = false;
+      return this.session.configuration.slice();
+    }
+    const { EventType } = this._api;
+    const len = this.session.configuration.length || 384;
+    const r = await this._step(
+      () =>
+        this._waitForEvent(EventType.COMMAND_RESULT, "the configuration read"),
+      () => this.session.protocol.readConfigurationMemory(0, len),
+    );
+    const m = this.session.protocol.memoryRead;
+    if (r.values?.[0] === 0 || !m)
+      throw new Error(r.message || "the configuration read failed");
+    return m.bytes.slice();
+  }
+
+  async writeInfoMemBytes(bytes) {
+    const r = await this.session.writeConfiguration(bytes);
+    this._framesFor = null;
+    if (!r.complete)
+      throw new Error(r.message || "the configuration write was not complete");
+  }
+
+  async updateSdLogConfig() {
+    const r = await this.session.updateSdLogConfig();
+    if (!r.complete)
+      throw new Error(r.message || "the device refused the update");
+  }
+
+  async setRebootOnDisconnect(enabled) {
+    const r = await this.session.setRebootOnDisconnect(!!enabled);
+    if (!r.complete) throw new Error(r.message || "the device refused it");
+  }
+
+  async readDaughterCardMem(offset, length) {
+    const { EventType } = this._api;
+    const r = await this._step(
+      () =>
+        this._waitForEvent(
+          EventType.COMMAND_RESULT,
+          "the expansion board read",
+        ),
+      () => this.session.protocol.readExpansionBoardMemory(offset, length),
+    );
+    const m = this.session.protocol.memoryRead;
+    if (r.values?.[0] === 0 || !m)
+      throw new Error(r.message || "the expansion board read failed");
+    return m.bytes.slice();
+  }
+
+  async writeDaughterCardMem(offset, data) {
+    const { EventType } = this._api;
+    const r = await this._step(
+      () =>
+        this._waitForEvent(
+          EventType.COMMAND_RESULT,
+          "the expansion board write",
+        ),
+      () => this.session.protocol.writeExpansionBoardMemory(offset, data),
+    );
+    if (r.values?.[0] === 0)
+      throw new Error(r.message || "the expansion board write was refused");
+  }
+
+  async writeSrBoard(board) {
+    const { EventType } = this._api;
+    const r = await this._step(
+      () => this._waitForEvent(EventType.COMMAND_RESULT, "the SR number write"),
+      () =>
+        this.session.protocol.writeExpansionBoard(
+          board.boardId,
+          board.boardRev,
+          board.specialRev ?? 0,
+        ),
+    );
+    if (r.values?.[0] === 0)
+      throw new Error(r.message || "the SR number was not written");
+    return this.readSrBoard();
+  }
+
+  // --- Calibration -----------------------------------------------------------------------------
+
+  async readCalibDump() {
+    throw gap("readCalibDump", GAPS.library.readCalibDump);
+  }
+
+  async writeCalibDump() {
+    throw gap("writeCalibDump", GAPS.library.writeCalibDump);
+  }
+
+  async applyCalibDump() {
+    throw gap("applyCalibDump", GAPS.library.readCalibDump);
+  }
+
+  // --- The event channel and audio -------------------------------------------------------------
+
+  async supportsEventChannel() {
+    const known = this.session.eventChannel;
+    if (known !== null) return known;
+    const r = await this.session.probeEventChannel();
+    return r.complete && this.session.eventChannel === true;
+  }
+
+  async setEventStream(enabled) {
+    const r = await this.session.setEventStream(!!enabled);
+    return r.complete && r.enabled === !!enabled;
+  }
+
+  async getEventChannelStatus() {
+    return this.session.readEventChannelStatus();
+  }
+
+  async supportsAudio() {
+    const known = this.session.audio;
+    if (known !== null) return known;
+    const r = await this.session.probeAudio();
+    return r.supported === true;
+  }
+
+  async getAudioStatus() {
+    return this.session.readAudioStatus();
+  }
+
+  // --- SD card over Bluetooth ------------------------------------------------------------------
+
+  async supportsSdTransfer() {
+    const id = this._identity();
+    const v =
+      (id.firmwareMajor << 16) | (id.firmwareMinor << 8) | id.firmwareInternal;
+    return id.hardwareVersion === 10 && v >= ((1 << 16) | (1 << 8) | 11);
+  }
+
+  async sdGetFreeSpace() {
+    throw gap("sdGetFreeSpace", GAPS.adapter.sdGetFreeSpace);
+  }
+
+  // --- The factory test ------------------------------------------------------------------------
+
+  async runFactoryTest(type, opts = {}) {
+    const { EventType } = this._api;
+    let seen = "";
+    const off = this._listen((e) => {
+      if (e.type === EventType.FACTORY_TEST_RESULT && e.factoryTest?.report) {
+        const text = e.factoryTest.report;
+        if (text.length > seen.length) {
+          opts.onChunk?.(text.slice(seen.length), text);
+          seen = text;
+        }
+      }
+    });
+    const run = this.session.factoryTest(type);
+    this._factoryTest = run.catch(() => {});
+    try {
+      const r = await run;
+      return r.report;
+    } finally {
+      off();
+      this._factoryTest = null;
+    }
+  }
+
+  async whenFactoryTestIdle() {
+    await this._factoryTest;
+  }
+
+  // --- The Bluetooth module update -------------------------------------------------------------
+
+  async updateBtModuleFirmware() {
+    throw gap("updateBtModuleFirmware", GAPS.library.updateBtModuleFirmware);
+  }
+
+  async whenBtModuleUpdateIdle() {}
+
+  requestedOptionalServices() {
+    return [];
+  }
+
+  // --- Internals -------------------------------------------------------------------------------
+
+  _identity() {
+    const id = this.session?.deviceIdentity;
+    if (!id) throw new Error("not connected");
+    return id;
+  }
+
+  _status(msg) {
+    try {
+      this.onStatus?.(msg);
+    } catch {
+      /* the page's handler */
+    }
+  }
+
+  _frameBuilder() {
+    const ch = this.session.channels;
+    if (this._framesFor !== ch) {
+      this._frames = createFrameBuilder(ch, this._api.Format);
+      this._framesFor = ch;
+      if (this._frames.unmapped.length) {
+        this._status(
+          `host-core engine: channels with no web SDK name, passed through as the library names them: ${this._frames.unmapped.join(", ")}`,
+        );
+      }
+    }
+    return this._frames;
+  }
+
+  _onSample(values) {
+    const cb = this.onStreamFrame;
+    if (!cb) return;
+    const t0 = this._meter ? performance.now() : 0;
+    const oc = this._frameBuilder().build(
+      values,
+      this.device?.name ?? "Shimmer3R",
+    );
+    if (this._meter) this._meter.frameBuilt(performance.now() - t0);
+    cb(oc);
+  }
+
+  _onEvent(e) {
+    const { EventType } = this._api;
+    if (this._listeners) for (const l of this._listeners) l(e);
+    if (e.type === EventType.STATUS) {
+      /* The library reads the status every 5 s while READY, to keep the link
+         awake (the Java driver's TIMER_READ_STATUS_PERIOD), and its STATUS
+         event does not say whether the firmware pushed it or that read asked
+         for it. The page's handler is for news, so it hears a status only when
+         it differs from the last one seen: what the web SDK passes on too. */
+      const key = JSON.stringify(e.status);
+      const changed =
+        this._lastStatusKey !== undefined && key !== this._lastStatusKey;
+      this._lastStatusKey = key;
+      if (changed && this._statusReads === 0) {
+        try {
+          this.onDeviceStatus?.({ ...e.status, raw: new Uint8Array(0) });
+        } catch {
+          /* the page's handler */
+        }
+      }
+    } else if (e.type === EventType.EVENT_RECORD && this.onEventRecord) {
+      const r = e.record;
+      const IN = this._sdk.EVENT_INPUT ?? { BUTTON: 0x01, TTL: 0x02 };
+      this.onEventRecord({
+        type: r.kind,
+        flags: r.flags,
+        seq: r.seq,
+        ticks: BigInt(Math.round(r.ticks)),
+        channel: r.channel,
+        state: r.state,
+        buttonDown: (r.state & IN.BUTTON) !== 0,
+        ttlHigh: (r.state & IN.TTL) !== 0,
+        dropped: r.dropped,
+      });
+    }
+  }
+
+  _onEnded(reason) {
+    if (this._closing) return;
+    this._status(`host-core session ended: ${reason}`);
+    try {
+      this.onDisconnect?.(new Error(reason));
+    } catch {
+      /* the page's handler */
+    }
+  }
+
+  _listen(fn) {
+    (this._listeners ??= new Set()).add(fn);
+    return () => this._listeners.delete(fn);
+  }
+
+  /* ShimmerSession has no promise for some of the protocol's calls; these use
+     its own step and waits, which are private in TypeScript but plain methods
+     in the built JavaScript. A gap in the binding's session: GAPS.session. */
+  _step(waitFor, call) {
+    return this.session.step(waitFor, call);
+  }
+
+  _waitForState(states, what) {
+    return this.session.waitForState(states, STEP_MS, what);
+  }
+
+  _waitForEvent(type, what) {
+    return this.session.waitForEvent(type, STEP_MS, what, (e) => e);
+  }
+}
