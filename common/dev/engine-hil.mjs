@@ -119,7 +119,7 @@ async function evaluate(expression) {
     awaitPromise: true,
     returnByValue: true,
     userGesture: true,
-    replMode: true,
+    replMode: false,
   });
   if (r.exceptionDetails) {
     const d = r.exceptionDetails;
