@@ -461,16 +461,19 @@ export class HostCoreShimmerClient {
     this._statusReads++;
     try {
       const st = await this.session.readStatus();
-      return { ...st, raw: this._noStatusBytes() };
+      return { ...st, raw: this._statusBytes() };
     } finally {
       this._statusReads--;
     }
   }
 
-  /* The library reports the status's flags, not its bytes, which the page
-     logs: an empty array, and the gap counted, rather than bytes made up from
-     the flags. */
-  _noStatusBytes() {
+  /* The bytes of the last status the device sent, which the page logs: the
+     library's statusBytes (ABI 26). A library without it reports the flags
+     alone, so an empty array, and the gap counted, rather than bytes made up
+     from the flags. */
+  _statusBytes() {
+    const p = this.session?.protocol;
+    if (p && "statusBytes" in p) return p.statusBytes ?? new Uint8Array(0);
     gap("status bytes", GAPS.library["status bytes"]);
     return new Uint8Array(0);
   }
@@ -795,16 +798,59 @@ export class HostCoreShimmerClient {
 
   // --- Calibration -----------------------------------------------------------------------------
 
+  /**
+   * The device's calibration dump, `{bytes, dump}` as the web SDK gives it,
+   * from the library's calibrationDump (ABI 26): the dump as the library last
+   * read it, at the handshake or in the read-back after a dump or
+   * configuration write. The web SDK reads it again on each call; the library
+   * holds the last read. `dump` is the web SDK's parse of the bytes, which the
+   * calibration editor renders.
+   */
   async readCalibDump() {
-    throw gap("readCalibDump", GAPS.library.readCalibDump);
+    const p = this.session?.protocol;
+    if (!p || !("calibrationDump" in p)) {
+      throw gap("readCalibDump", GAPS.library.readCalibDump);
+    }
+    const bytes = p.calibrationDump;
+    if (!bytes) {
+      throw new Error(
+        "the device gave no calibration dump: none was read, or its length is unusable (an erased dump)",
+      );
+    }
+    return { bytes, dump: this._sdk.parseCalibDump?.(bytes) ?? null };
   }
 
-  async writeCalibDump() {
-    throw gap("writeCalibDump", GAPS.library.writeCalibDump);
+  /**
+   * Writes a whole calibration dump through the library's
+   * writeCalibrationDump (ABI 26): chunks of 128 bytes from offset 0, then the
+   * dump and the configuration read back. The firmware applies a dump once
+   * its last chunk is in (log-and-stream-common ShimCalib_ramWrite), so no
+   * UPD_CALIB_DUMP follows: `opts.update` changes nothing here.
+   */
+  async writeCalibDump(bytes) {
+    const s = this.session;
+    if (typeof s?.writeCalibrationDump !== "function") {
+      throw gap("writeCalibDump", GAPS.library.writeCalibDump);
+    }
+    const r = await s.writeCalibrationDump(new Uint8Array(bytes));
+    if (!r.complete) {
+      throw new Error(
+        r.message || "the calibration dump write was not complete",
+      );
+    }
   }
 
-  async applyCalibDump() {
-    throw gap("applyCalibDump", GAPS.library.readCalibDump);
+  /**
+   * The web SDK takes a dump into its streaming conversion here. The library
+   * applies the dump itself as it reads it, so this changes nothing. It
+   * returns the inertial groups whose calibration in force came from the dump,
+   * as the web SDK returns the groups the dump supplied.
+   */
+  applyCalibDump() {
+    const info = this.calibrationInfo;
+    return Object.entries(info?.inertial ?? {})
+      .filter(([, v]) => v.source === "radio-dump")
+      .map(([group]) => group);
   }
 
   // --- The event channel and audio -------------------------------------------------------------
@@ -1106,18 +1152,23 @@ export class HostCoreShimmerClient {
     const { EventType } = this._api;
     if (this._listeners) for (const l of this._listeners) l(e);
     if (e.type === EventType.STATUS) {
-      /* The library reads the status every 5 s while READY, to keep the link
-         awake (the Java driver's TIMER_READ_STATUS_PERIOD), and its STATUS
-         event does not say whether the firmware pushed it or that read asked
-         for it. The page's handler is for news, so it hears a status only when
-         it differs from the last one seen: what the web SDK passes on too. */
+      /* The page's handler is for news, as the web SDK's is: a status the
+         firmware pushed unasked, or a keep-alive read's that changed. Not the
+         answer to getStatus, which goes to its own caller. The library reads
+         the status every 5 s while READY, to keep the link awake (the Java
+         driver's TIMER_READ_STATUS_PERIOD), and says which statuses were
+         pushed (statusPushed, ABI 26). A library that cannot say leaves the
+         change alone to go by. */
+      const p = this.session.protocol;
+      const pushed = "statusPushed" in p ? p.statusPushed : null;
       const key = JSON.stringify(e.status);
       const changed =
         this._lastStatusKey !== undefined && key !== this._lastStatusKey;
       this._lastStatusKey = key;
-      if (changed && this._statusReads === 0) {
+      const news = pushed === true || (changed && this._statusReads === 0);
+      if (news) {
         try {
-          this.onDeviceStatus?.({ ...e.status, raw: new Uint8Array(0) });
+          this.onDeviceStatus?.({ ...e.status, raw: this._statusBytes() });
         } catch {
           /* the page's handler */
         }
