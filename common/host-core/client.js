@@ -70,6 +70,9 @@ export const GAPS = Object.freeze({
       "a STATUS event does not say whether the firmware pushed it or the library's 5 s keep-alive read asked for it",
   },
   adapter: {},
+  /* Reached through the session's internal step on a library before ABI 26,
+     whose session has public promises for them; writeConfigurationMemory has
+     none yet. */
   session: [
     "setCrcMode",
     "startStreamingAndLogging",
@@ -78,6 +81,7 @@ export const GAPS = Object.freeze({
     "readExpansionBoardMemory",
     "writeExpansionBoardMemory",
     "writeExpansionBoard",
+    "writeConfigurationMemory",
   ],
 });
 
@@ -317,18 +321,27 @@ export class HostCoreShimmerClient {
 
   async inquiry() {
     const s = this.session;
+    // A library with a re-inquiry sends INQUIRY again; otherwise this answers
+    // from the inquiry the handshake, or the last configuration write, made.
+    if (typeof s.inquire === "function") await s.inquire();
     const fb = this._frameBuilder();
+    const p = s.protocol;
     const packet = /packet size (\d+)/.exec(s.identity ?? "");
     const cfg = s.configuration;
     const enabledSensors =
       cfg.length > 5 ? cfg[3] | (cfg[4] << 8) | (cfg[5] << 16) : 0;
+    /* The reply's payload (inquiryResponse: after the 0x02 opcode, without
+       the checksum) ends with the channel count, the buffer size and the
+       channel IDs in packet order (inquiryChannelIds), from ABI 26. */
+    const reply = p.inquiryResponse ?? null;
+    const ids = p.inquiryChannelIds ?? null;
     const info = {
       opcode: 0x02,
       adcRaw: 0,
       samplingRateHz: s.samplingRate,
-      numChannels: fb.schemaFields.length,
-      bufferSize: 1,
-      channelIds: [],
+      numChannels: ids ? ids.length : fb.schemaFields.length,
+      bufferSize: reply && ids ? reply[reply.length - ids.length - 1] : 1,
+      channelIds: ids ?? [],
       schema: {
         fields: fb.schemaFields,
         // The library's packet size leaves out the 0x00 header byte, which
@@ -336,7 +349,8 @@ export class HostCoreShimmerClient {
         frameBytes: packet ? Number(packet[1]) + 1 : 0,
         enabledSensors,
       },
-      bytes: new Uint8Array(0),
+      // As the web SDK's: the reply with its opcode.
+      bytes: reply ? Uint8Array.of(0x02, ...reply) : new Uint8Array(0),
     };
     this.onInquiry?.(info);
     return info;
@@ -353,6 +367,16 @@ export class HostCoreShimmerClient {
 
   async startStreamingAndLogging() {
     this._frameBuilder().resetTimeline();
+    if (typeof this.session.startStreamingAndLogging === "function") {
+      // ABI 26's session: resolves once STREAMING, rejects with a refusal's
+      // message at once.
+      try {
+        await this.session.startStreamingAndLogging();
+      } catch (e) {
+        throw this._logStartError("START_SDBT", e?.message);
+      }
+      return;
+    }
     const { State, EventType } = this._api;
     /* Started once STREAMING; refused (NACK) with a LOGGING_RESULT that is
        not complete, the device staying READY. */
@@ -380,6 +404,10 @@ export class HostCoreShimmerClient {
   }
 
   async stopStreamingAndLogging() {
+    if (typeof this.session.stopStreamingAndLogging === "function") {
+      await this.session.stopStreamingAndLogging();
+      return;
+    }
     const { State } = this._api;
     await this._step(
       () => this._waitForState([State.READY], "the stream and log to stop"),
@@ -424,6 +452,11 @@ export class HostCoreShimmerClient {
   }
 
   async setCrcMode(mode) {
+    if (typeof this.session.setCrcMode === "function") {
+      const r = await this.session.setCrcMode(mode);
+      if (!r.complete) throw new Error(r.message || "the CRC mode was refused");
+      return;
+    }
     const { EventType } = this._api;
     const r = await this._step(
       () => this._waitForEvent(EventType.COMMAND_RESULT, "the link CRC"),
@@ -603,17 +636,7 @@ export class HostCoreShimmerClient {
       this._configFresh = false;
       return this.session.configuration.slice();
     }
-    const { EventType } = this._api;
-    const len = this.session.configuration.length || 384;
-    const r = await this._step(
-      () =>
-        this._waitForEvent(EventType.COMMAND_RESULT, "the configuration read"),
-      () => this.session.protocol.readConfigurationMemory(0, len),
-    );
-    const m = this.session.protocol.memoryRead;
-    if (r.values?.[0] === 0 || !m)
-      throw new Error(r.message || "the configuration read failed");
-    return m.bytes.slice();
+    return this.readInfoMem(0, this.session.configuration.length || 384);
   }
 
   /** `data` put into the configuration at `address` and written as a whole
@@ -636,6 +659,9 @@ export class HostCoreShimmerClient {
   /** `length` bytes of the configuration memory from `address`, read from the
    * device (GET_INFOMEM), as the raw byte log's long-reply check reads them. */
   async readInfoMem(address, length) {
+    if (typeof this.session.readConfigurationMemory === "function") {
+      return this.session.readConfigurationMemory(address, length);
+    }
     const { EventType } = this._api;
     const r = await this._step(
       () =>
@@ -751,6 +777,9 @@ export class HostCoreShimmerClient {
   }
 
   async readDaughterCardMem(offset, length) {
+    if (typeof this.session.readExpansionBoardMemory === "function") {
+      return this.session.readExpansionBoardMemory(offset, length);
+    }
     const { EventType } = this._api;
     const r = await this._step(
       () =>
@@ -767,6 +796,13 @@ export class HostCoreShimmerClient {
   }
 
   async writeDaughterCardMem(offset, data) {
+    const s = this.session;
+    if (typeof s.writeExpansionBoardMemory === "function") {
+      const r = await s.writeExpansionBoardMemory(offset, data);
+      if (!r.complete)
+        throw new Error(r.message || "the expansion board write was refused");
+      return;
+    }
     const { EventType } = this._api;
     const r = await this._step(
       () =>
@@ -774,25 +810,30 @@ export class HostCoreShimmerClient {
           EventType.COMMAND_RESULT,
           "the expansion board write",
         ),
-      () => this.session.protocol.writeExpansionBoardMemory(offset, data),
+      () => s.protocol.writeExpansionBoardMemory(offset, data),
     );
     if (r.values?.[0] === 0)
       throw new Error(r.message || "the expansion board write was refused");
   }
 
   async writeSrBoard(board) {
-    const { EventType } = this._api;
-    const r = await this._step(
-      () => this._waitForEvent(EventType.COMMAND_RESULT, "the SR number write"),
-      () =>
-        this.session.protocol.writeExpansionBoard(
-          board.boardId,
-          board.boardRev,
-          board.specialRev ?? 0,
-        ),
-    );
-    if (r.values?.[0] === 0)
-      throw new Error(r.message || "the SR number was not written");
+    const s = this.session;
+    const args = [board.boardId, board.boardRev, board.specialRev ?? 0];
+    let complete;
+    let message;
+    if (typeof s.writeExpansionBoard === "function") {
+      ({ complete, message } = await s.writeExpansionBoard(...args));
+    } else {
+      const { EventType } = this._api;
+      const r = await this._step(
+        () =>
+          this._waitForEvent(EventType.COMMAND_RESULT, "the SR number write"),
+        () => s.protocol.writeExpansionBoard(...args),
+      );
+      complete = r.values?.[0] !== 0;
+      message = r.message;
+    }
+    if (!complete) throw new Error(message || "the SR number was not written");
     return this.readSrBoard();
   }
 
@@ -1119,10 +1160,31 @@ export class HostCoreShimmerClient {
     }
   }
 
+  /** The packet's channels in inquiry order, by the web SDK's names: the
+   * library's channel IDs (inquiryChannelIds, ABI 26) named by the web SDK's
+   * own schema builder. Null when either is missing. */
+  _packetOrder() {
+    const ids = this.session.protocol.inquiryChannelIds;
+    const build = this._sdk.buildStreamSchema;
+    if (!ids?.length || typeof build !== "function") return null;
+    try {
+      return build(ids, "u24", { generation: this.generation }).fields.map(
+        (f) => f.name,
+      );
+    } catch {
+      return null;
+    }
+  }
+
   _frameBuilder() {
     const ch = this.session.channels;
     if (this._framesFor !== ch) {
-      this._frames = createFrameBuilder(ch, this._api.Format, this._timeline);
+      this._frames = createFrameBuilder(
+        ch,
+        this._api.Format,
+        this._timeline,
+        this._packetOrder(),
+      );
       this._framesFor = ch;
       if (this._frames.unmapped.length) {
         this._status(

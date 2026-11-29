@@ -165,8 +165,13 @@ export class CoreFrame {
  * @param {{CALIBRATED: number}} Format the binding's Format
  * @param {ReturnType<typeof createTimeline>} [timeline] the stream's wall
  *   clock, which outlives one channel list (see createTimeline)
+ * @param {readonly string[]|null} [packetOrder] the packet's channels in the
+ *   order the inquiry lists them, by the web SDK's names. The library lists
+ *   its channels as the Java driver builds its message; the web SDK's frames,
+ *   and so the page's recording columns, follow the packet. Without it, the
+ *   library's order stands.
  */
-export function createFrameBuilder(channels, Format, timeline) {
+export function createFrameBuilder(channels, Format, timeline, packetOrder) {
   const raws = [];
   const cals = [];
   const unmapped = [];
@@ -200,6 +205,15 @@ export function createFrameBuilder(channels, Format, timeline) {
     const unit = UNIT_MAP.get(c.units) ?? c.units;
     (kind === "raw" ? raws : cals).push({ i, name, unit, kind });
   });
+  if (packetOrder?.length) {
+    // A stable sort: what the packet does not carry (derived values) keeps
+    // the library's order, after what it does.
+    const at = new Map(packetOrder.map((n, k) => [n, k]));
+    const byPacket = (a, b) =>
+      (at.get(a.name) ?? Infinity) - (at.get(b.name) ?? Infinity);
+    raws.sort(byPacket);
+    cals.sort(byPacket);
+  }
   const plan = [...raws, ...cals];
   const sys = host.System_Timestamp ?? -1;
   const prr = host.Packet_Reception_Rate_Trial ?? -1;
