@@ -27,7 +27,7 @@
  */
 
 import { TransportLink } from "./transport-link.js";
-import { createFrameBuilder } from "./frames.js";
+import { createFrameBuilder, createTimeline } from "./frames.js";
 
 export class HostCoreGapError extends Error {
   constructor(member, why) {
@@ -69,11 +69,7 @@ export const GAPS = Object.freeze({
     "status pushed":
       "a STATUS event does not say whether the firmware pushed it or the library's 5 s keep-alive read asked for it",
   },
-  adapter: {
-    applyExgPresetLive: "the ExG presets are not mapped yet",
-    readExgConfig: "not mapped yet",
-    writeExgConfig: "not mapped yet",
-  },
+  adapter: {},
   session: [
     "setCrcMode",
     "startStreamingAndLogging",
@@ -110,6 +106,34 @@ function sdDirEntry(e) {
     mtime,
   };
 }
+
+/** The web SDK's inertial groups, as the library names the sensor and the
+ * configuration's range setting (calibration.rs, sensor_of). */
+const IMU_GROUPS = [
+  ["lnAccel", "accel_ln", "accel_ln_range"],
+  ["wrAccel", "accel_wr", "wr_accel_range"],
+  ["gyro", "gyro", "gyro_range"],
+  ["mag", "mag", "mag_range"],
+  ["altAccel", "alt_accel", "alt_accel_range"],
+  ["altMag", "alt_mag", "alt_mag_range"],
+];
+
+/** The web SDK's ExG presets, as the library names the ExG sensor each turns
+ * on (exg.rs, EXG_SENSORS). */
+const EXG_PRESETS = {
+  ecg: "ecg",
+  emg: "emg",
+  "test-signal": "exg_test",
+  respiration: "exg_respiration",
+};
+const EXG_SENSORS = new Set([
+  "ecg",
+  "emg",
+  "exg_test",
+  "exg_respiration",
+  "exg_three_unipolar",
+  "exg_custom",
+]);
 
 /** How long the link is left quiet after an SD abort (see sdAbortTransfer). */
 const SD_ABORT_QUIET_MS = 250;
@@ -162,6 +186,9 @@ export class HostCoreShimmerClient {
 
     this._frames = null;
     this._framesFor = null;
+    /* The stream's wall clock: outlives a channel list, and a clock read
+       stands across stream restarts (frames.js, createTimeline). */
+    this._timeline = createTimeline();
     this._statusReads = 0;
     this._configFresh = false;
     this._factoryTest = null;
@@ -189,6 +216,9 @@ export class HostCoreShimmerClient {
     const link = new TransportLink(this.transport, {
       description: this._description,
     });
+    // A new link starts with no clock reading.
+    this._timeline = createTimeline();
+    this._framesFor = null;
     this.session = new ShimmerSession(this._core.lib, link, {
       onEvent: (e) => this._onEvent(e),
       onSample: (values) => this._onSample(values),
@@ -199,6 +229,7 @@ export class HostCoreShimmerClient {
     await this.session.start();
     this._handshakeMs = performance.now() - t0;
     this._configFresh = true;
+    this._batteryFresh = true;
     this._status(
       `host-core handshake ${this._handshakeMs.toFixed(0)} ms: ${this.session.identity}`,
     );
@@ -411,7 +442,15 @@ export class HostCoreShimmerClient {
   }
 
   async getBattery() {
-    const b = await this.session.readBattery();
+    /* The handshake read the battery moments ago: the first read after it is
+       answered from that, as readInfoMemBytes is, so the connect costs one
+       GET_VBATT as it does on the web SDK. */
+    let b = null;
+    if (this._batteryFresh) {
+      this._batteryFresh = false;
+      b = this.session.battery;
+    }
+    b ??= await this.session.readBattery();
     return {
       adcValue: null,
       voltage: b.volts,
@@ -435,8 +474,76 @@ export class HostCoreShimmerClient {
   // --- The clock -------------------------------------------------------------------------------
 
   async getRtcTime() {
+    const before = Date.now();
     const unixMs = await this.session.readRealTimeClock();
+    const after = Date.now();
+    /* Anchors the stream's wall clock on the way past, as the web SDK's
+       getRtcTime does: exactly on a Shimmer3R, whose packet timestamp is the
+       low 24 bits of this clock; on a Shimmer3 to within half the round trip. */
+    this._timeline.anchorToRwc(unixMs, (before + after) / 2, {
+      aligned: this.generation === "shimmer3r",
+      rttMs: after - before,
+    });
     return { ticks: BigInt(Math.round(unixMs * TICKS_PER_MS)), unixMs };
+  }
+
+  /** What places the stream's samples in real-world time (frames.js,
+   * createTimeline): the web SDK's `timelineState`. */
+  get timelineState() {
+    return this._timeline.state;
+  }
+
+  /**
+   * Which calibration each inertial sensor's calibrated values use, at the
+   * range the configuration sets: the web SDK's `calibrationInfo`, which the
+   * page logs as each stream starts. From the library's calibrations, which
+   * are the handshake's (its dump, and the configuration's blocks for the
+   * ranges in use) over each sensor's defaults. `source` names where the
+   * values in force came from: "radio-dump" the calibration dump,
+   * "configuration" the configuration's calibration blocks, "default" none.
+   */
+  get calibrationInfo() {
+    const s = this.session;
+    if (!s?.deviceIdentity) return null;
+    const { CalibrationSource: CS } = this._api;
+    const sourceName = new Map([
+      [CS.DUMP, "radio-dump"],
+      [CS.CONFIGURATION, "configuration"],
+      [CS.SD_HEADER, "sd-header"],
+      [CS.NONE, "default"],
+    ]);
+    let cfg = null;
+    try {
+      cfg = s.editConfiguration();
+    } catch {
+      return null;
+    }
+    if (!cfg) return null;
+    try {
+      const has = new Set(cfg.settings.map((x) => x.key));
+      const calibrations = s.calibrations;
+      const inertial = {};
+      for (const [group, sensor, rangeKey] of IMU_GROUPS) {
+        if (!has.has(rangeKey) || !cfg.sensors.includes(sensor)) continue;
+        const range = cfg.get(rangeKey);
+        const c = calibrations.find(
+          (x) => x.sensor === sensor && x.range === range,
+        );
+        const source = c ? (sourceName.get(c.source) ?? "default") : "default";
+        inertial[group] = {
+          range,
+          source,
+          usingDefaultCalibration: source === "default" || !c?.own,
+          staleDefault: false,
+        };
+      }
+      return {
+        inertial,
+        gsr: has.has("gsr_range") ? { range: cfg.get("gsr_range") } : null,
+      };
+    } finally {
+      cfg.close();
+    }
   }
 
   async setRtcTime(unixMs) {
@@ -509,6 +616,90 @@ export class HostCoreShimmerClient {
     this._framesFor = null;
     if (!r.complete)
       throw new Error(r.message || "the configuration write was not complete");
+  }
+
+  // --- ExG ------------------------------------------------------------------------------------
+
+  /** The two chips' register banks, ten bytes each (configuration bytes
+   * 10-29), as the library last read the configuration. The web SDK reads them
+   * from the chips (GET_EXG_REGS); the firmware answers that from the same
+   * stored bytes. */
+  async readExgConfig() {
+    const cfg = this.session.configuration;
+    if (cfg.length < 30) throw new Error("the configuration has not been read");
+    return { exg1: cfg.slice(10, 20), exg2: cfg.slice(20, 30) };
+  }
+
+  /** Both banks, through the library's writeExgRegisters: SET_EXG_REGS for
+   * each chip that differs from the device's, then everything read back, as
+   * the Java driver's writeEXGConfiguration. */
+  async writeExgConfig(exg1, exg2) {
+    if (exg1?.length !== 10 || exg2?.length !== 10) {
+      throw new RangeError(
+        `ExG register banks must be exactly 10 bytes each, got ${exg1?.length}/${exg2?.length}.`,
+      );
+    }
+    const regs = new Uint8Array(20);
+    regs.set(exg1, 0);
+    regs.set(exg2, 10);
+    const r = await this.session.writeExgRegisters(regs);
+    this._framesFor = null;
+    if (!r.complete)
+      throw new Error(r.message || "the ExG registers were not written");
+  }
+
+  /**
+   * An ExG preset, live: the library's ExG sensor turned on with its defaults
+   * (the Java driver's SensorEXG presets, with the data rate from the sampling
+   * rate) at the resolution asked for, its registers written first, then the
+   * configuration with the enabled sensors, which the Java driver's write flow
+   * always sends last. "off" turns the ExG sensors off, which drops their
+   * enable bits; the registers are left as they are, as the web SDK leaves
+   * them.
+   */
+  async applyExgPresetLive(preset, resolution = "16bit") {
+    const s = this.session;
+    const cfg = s.editConfiguration();
+    if (!cfg) throw new Error("the configuration has not been read");
+    let bytes;
+    try {
+      const exg = cfg.sensors.filter((k) => EXG_SENSORS.has(k));
+      if (!exg.length) throw new Error("this device has no ExG board");
+      if (preset === "off") {
+        for (const k of exg)
+          if (cfg.sensorEnabled(k)) cfg.setSensorEnabled(k, false);
+      } else {
+        const sensor = EXG_PRESETS[preset];
+        if (!sensor) throw new RangeError(`no ExG preset "${preset}"`);
+        if (!exg.includes(sensor))
+          throw new Error(`this device's ExG board has no ${preset} preset`);
+        cfg.setSensorEnabled(sensor, true);
+        cfg.set("exg_resolution", resolution === "24bit" ? 1 : 0);
+      }
+      cfg.applyFirmwareRules(s.protocol);
+      bytes = cfg.bytes;
+    } finally {
+      cfg.close();
+    }
+    if (preset !== "off") {
+      await this.writeExgConfig(bytes.slice(10, 20), bytes.slice(20, 30));
+    }
+    await this.writeInfoMemBytes(bytes);
+    this._status(
+      `ExG preset '${preset}'${preset === "off" ? "" : ` (${resolution})`} applied.`,
+    );
+  }
+
+  async enableEMG16Bit() {
+    await this.applyExgPresetLive("emg", "16bit");
+  }
+
+  async enableECG16Bit() {
+    await this.applyExgPresetLive("ecg", "16bit");
+  }
+
+  async enableEXGTestSignal16Bit() {
+    await this.applyExgPresetLive("test-signal", "16bit");
   }
 
   async updateSdLogConfig() {
@@ -851,7 +1042,7 @@ export class HostCoreShimmerClient {
   _frameBuilder() {
     const ch = this.session.channels;
     if (this._framesFor !== ch) {
-      this._frames = createFrameBuilder(ch, this._api.Format);
+      this._frames = createFrameBuilder(ch, this._api.Format, this._timeline);
       this._framesFor = ch;
       if (this._frames.unmapped.length) {
         this._status(

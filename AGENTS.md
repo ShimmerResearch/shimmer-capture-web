@@ -49,7 +49,19 @@ client. `common/host-core/client.js` is the client's surface on the library's
 
 That fills `vendor/logandstream/`, which git ignores and **must stay ignored**:
 shimmer-host-core is private, this repository is public, and Pages serves `main`.
-Branches with this work stay local until the library's publication is decided.
+The adapter itself carries none of the library and may be pushed. Without
+`vendor/logandstream/`, `?engine=core` falls back to the web SDK and logs why. How
+the library reaches the public page is a decision still to be made.
+
+Where the engines differ by design, the library's behaviour is not a gap:
+- Its handshake sets the device's clock to this host's time (unless the device is
+  logging), as the Java driver's does.
+- It reads the calibration dump, status and battery inside the handshake.
+- It writes a configuration as the changed pages, then reads everything back.
+- It turns an ExG sensor on only on a board that has ExG.
+
+The checks in `verify.mjs` that test the web SDK's own wire sequence fail on this
+engine for those reasons.
 
 - `?engine=core` picks it for one load; `localStorage["shimmerCapture.engine"] = "core"`
   makes it standing, for a harness that builds its own URLs. The URL wins, and the

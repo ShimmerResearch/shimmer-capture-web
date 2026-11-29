@@ -163,8 +163,10 @@ export class CoreFrame {
  *
  * @param {readonly {name: string, format: number, units: string}[]} channels
  * @param {{CALIBRATED: number}} Format the binding's Format
+ * @param {ReturnType<typeof createTimeline>} [timeline] the stream's wall
+ *   clock, which outlives one channel list (see createTimeline)
  */
-export function createFrameBuilder(channels, Format) {
+export function createFrameBuilder(channels, Format, timeline) {
   const raws = [];
   const cals = [];
   const unmapped = [];
@@ -203,10 +205,7 @@ export function createFrameBuilder(channels, Format) {
   const prr = host.Packet_Reception_Rate_Trial ?? -1;
   const prrNow = host.Packet_Reception_Rate_Current ?? -1;
   const batt = host.Batt_Percentage ?? -1;
-
-  /** The least arrival delay seen: this host's time of arrival less the
-   * device's time, which anchors the device's clock to the wall clock. */
-  let offset = Infinity;
+  const clock = timeline ?? createTimeline();
 
   return {
     plan,
@@ -214,7 +213,7 @@ export function createFrameBuilder(channels, Format) {
     /** The fields the inquiry would list, raw ones, in packet order. */
     schemaFields: raws.map((p) => ({ name: p.name })),
     resetTimeline() {
-      offset = Infinity;
+      clock.reset();
     },
     build(values, deviceId) {
       const oc = new CoreFrame(deviceId);
@@ -231,15 +230,16 @@ export function createFrameBuilder(channels, Format) {
       if (tsCal >= 0) {
         f.push({ name: "TIMESTAMP", value: deviceMs, unit: "ms", kind: "cal" });
       }
-      if (sys >= 0 && Number.isFinite(deviceMs)) {
-        const d = values[sys] - deviceMs;
-        if (d < offset) offset = d;
-        f.push({
-          name: "Timestamp_Unix",
-          value: deviceMs + offset,
-          unit: "ms",
-          kind: "cal",
-        });
+      if (Number.isFinite(deviceMs)) {
+        const unixMs = clock.place(deviceMs, sys >= 0 ? values[sys] : NaN);
+        if (Number.isFinite(unixMs)) {
+          f.push({
+            name: "Timestamp_Unix",
+            value: unixMs,
+            unit: "ms",
+            kind: "cal",
+          });
+        }
       }
       for (let k = 0; k < plan.length; k++) {
         const p = plan[k];
@@ -257,6 +257,133 @@ export function createFrameBuilder(channels, Format) {
         battPercent: batt >= 0 ? values[batt] : NaN,
       };
       return oc;
+    },
+  };
+}
+
+/** The device's real-world clock runs at 32768 Hz. */
+const TICKS_PER_MS = 32.768;
+/** The packet timestamp's width: 24 bits on every LogAndStream firmware the
+ * library takes (Shimmer3 from v1.01.003, and every Shimmer3R). */
+const TIMESTAMP_BITS = 24;
+
+/**
+ * The stream's wall clock: what places each sample in real-world time, and the
+ * state the page reads as `timelineState` (`source`, the anchor, its
+ * uncertainty, the device's skew from this host, the counter's wraps).
+ *
+ * - **rwc-aligned**, a Shimmer3R whose clock has been read: the packet
+ *   timestamp is the low 24 bits of the device's real-world clock
+ *   (log-and-stream-common `Sensing/shimmer_sensing.c`, `RTC/shimmer_rtc.h`),
+ *   so a sample's time is the value congruent to its counter that lies nearest
+ *   the clock reading carried forward by this host's clock. That is exact to
+ *   the tick once the wrap is picked; `wrapMarginMs` says how far this host's
+ *   clock could have been out and still picked the same wrap.
+ * - **rwc-estimated**, a Shimmer3 whose clock has been read: its counter and
+ *   real-world clock differ by an offset the host cannot read, so the reading
+ *   carried forward is the answer, give or take half the read's round trip.
+ * - **host**, no clock read: the least arrival delay seen, this host's arrival
+ *   time less the device's time, places the samples.
+ *
+ * A clock read stands until the next one, across stream restarts: each stream
+ * binds it to its own first sample, since the library's counter unwrapping
+ * starts again with each stream.
+ */
+export function createTimeline() {
+  const modulo = 2 ** TIMESTAMP_BITS;
+  let request = null;
+  let anchor = null;
+  let hostOffset = Infinity;
+  let hostAnchor = null;
+  let firstCycle = null;
+  let wraps = 0;
+
+  function bind(unwrapped, arrivalMs) {
+    const r = request;
+    const approxTicks =
+      r.rwcMs * TICKS_PER_MS + (arrivalMs - r.hostMs) * TICKS_PER_MS;
+    let absolute = approxTicks;
+    let wrapMarginMs = null;
+    if (r.kind === "rwc-aligned") {
+      const low = ((unwrapped % modulo) + modulo) % modulo;
+      const cycles = (approxTicks - low) / modulo;
+      absolute = Math.round(cycles) * modulo + low;
+      wrapMarginMs =
+        ((0.5 - Math.abs(cycles - Math.round(cycles))) * modulo) / TICKS_PER_MS;
+    }
+    const unixMs = absolute / TICKS_PER_MS;
+    anchor = {
+      source: r.kind,
+      unwrappedTicks: unwrapped,
+      unixMs,
+      hostMs: arrivalMs,
+      uncertaintyMs: r.uncertaintyMs,
+      wrapMarginMs,
+      skewMs: unixMs - arrivalMs,
+    };
+  }
+
+  return {
+    /**
+     * A clock reading: `rwcMs` the device's clock, `hostMs` this host's at the
+     * read's midpoint. `aligned` for a Shimmer3R (see above).
+     */
+    anchorToRwc(rwcMs, hostMs, { aligned, rttMs = 0 }) {
+      request = {
+        kind: aligned ? "rwc-aligned" : "rwc-estimated",
+        rwcMs,
+        hostMs,
+        uncertaintyMs: aligned ? 0 : rttMs / 2,
+      };
+      anchor = null;
+    },
+    /** A new stream: its first sample binds the anchor again. */
+    reset() {
+      anchor = null;
+      hostOffset = Infinity;
+      hostAnchor = null;
+      firstCycle = null;
+      wraps = 0;
+    },
+    /**
+     * One sample's wall-clock time, ms since the Unix epoch: `deviceMs` the
+     * library's unwrapped timestamp, `arrivalMs` this host's time when the
+     * sample arrived. NaN with neither a clock reading nor an arrival time.
+     */
+    place(deviceMs, arrivalMs) {
+      const unwrapped = Math.round(deviceMs * TICKS_PER_MS);
+      const cycle = Math.floor(unwrapped / modulo);
+      if (firstCycle === null) firstCycle = cycle;
+      wraps = cycle - firstCycle;
+      if (!anchor && request && Number.isFinite(arrivalMs)) {
+        bind(unwrapped, arrivalMs);
+      }
+      if (anchor) {
+        return (
+          anchor.unixMs + (unwrapped - anchor.unwrappedTicks) / TICKS_PER_MS
+        );
+      }
+      if (!Number.isFinite(arrivalMs)) return NaN;
+      const d = arrivalMs - deviceMs;
+      if (d < hostOffset) hostOffset = d;
+      hostAnchor ??= { hostMs: arrivalMs };
+      return deviceMs + hostOffset;
+    },
+    /** As the web SDK's `timelineState`, which the page reads. */
+    get state() {
+      const a = anchor;
+      const source = a?.source ?? request?.kind ?? (hostAnchor ? "host" : null);
+      return {
+        source,
+        anchorHostMs: a?.hostMs ?? hostAnchor?.hostMs ?? null,
+        anchorUnixMs: a?.unixMs ?? null,
+        anchorUncertaintyMs: a?.uncertaintyMs ?? 0,
+        wrapMarginMs: a?.wrapMarginMs ?? null,
+        skewMs: a?.skewMs ?? null,
+        wraps,
+        timestampBits: TIMESTAMP_BITS,
+        reorderWindowTicks: null,
+      };
     },
   };
 }
