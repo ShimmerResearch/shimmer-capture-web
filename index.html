@@ -1715,6 +1715,10 @@
             sdk,
             meter,
             description,
+            /* The link CRC applyLinkCrc will ask for, so that the library's
+               handshake turns it on instead of 1 byte (the selector is locked
+               while a link is up). */
+            crcMode: Number($("crcMode")?.value ?? 0),
           });
         }
         return new sdk.Shimmer3RClient({ debug: false, transport });

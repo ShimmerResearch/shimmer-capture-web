@@ -3,7 +3,7 @@
  *
  *     node common/dev/engine-hil.mjs --unit Shimmer3R-5307 [--seconds 60]
  *         [--rate-test 10] [--engines sdk,core] [--base http://localhost:8162/]
- *         [--json out.json]
+ *         [--json out.json] [--crc 0|1|2]
  *
  * Serve this folder first (`npx http-server . -p 8162 -c-1`), with
  * `vendor/logandstream/` synced (sync-host-core.ps1).
@@ -33,6 +33,10 @@
  *   The default is LEDS (1), which only lights the LEDs. MAIN and ICS also
  *   write and restore a test pattern in the expansion board's EEPROM.
  *
+ * --crc sets the page's Link CRC before connecting (the page's own default
+ * otherwise), and the report gives the SET_CRC writes and the mode the client
+ * ended in.
+ *
  * It writes no configuration and leaves the device's clock alone, on both
  * engines. The PC's Bluetooth adapter is shared with the other HILs: claim it
  * first.
@@ -60,6 +64,7 @@ const { values: opts } = parseArgs({
     "chooser-s": { type: "string", default: "40" },
     "no-checks": { type: "boolean", default: false },
     factory: { type: "string", default: "1" },
+    crc: { type: "string" },
     // The page's mock sensor instead of a unit, with its URL options, e.g.
     // --mock "rate=1024&sensors=0x0430E7": the same run with no hardware.
     mock: { type: "string" },
@@ -263,6 +268,11 @@ async function runEngine(engine) {
     "the page",
   );
   result.pageEngine = await evaluate(`window.__engine`);
+  if (opts.crc !== undefined) {
+    await evaluate(
+      `(() => { const s = document.getElementById("crcMode"); s.value = ${JSON.stringify(opts.crc)}; s.dispatchEvent(new Event("change")); return s.value; })()`,
+    );
+  }
   const logFrom = (await logLines()).length;
 
   // Connect BLE, answering the chooser.
@@ -311,6 +321,9 @@ async function runEngine(engine) {
   );
   result.connectTx = await evaluate(
     `(window.__gattTx ?? []).map((w) => w.head[0])`,
+  );
+  result.crc = await evaluate(
+    `({ asked: document.getElementById("crcMode").value, pill: document.getElementById("crcPill")?.textContent, mode: window.__captureClient?.crcMode ?? null, failures: window.__captureClient?.crcFailures ?? null, sent: (window.__gattTx ?? []).filter((w) => w.head[0] === 0x8b).map((w) => w.head.slice(0, 2)) })`,
   );
   if (!opts["no-checks"]) result.checks = await deviceChecks();
 
@@ -377,6 +390,12 @@ function describeChecks(r) {
     `GATT writes: ${r.connectTx?.length ?? 0} to connect (${(r.connectTx ?? []).map(hex).join(" ")}), ` +
       `${r.tx?.length ?? 0} in all; SET_RWC (8f) ${setRwc}×`,
   );
+  if (r.crc) {
+    out.push(
+      `link CRC: asked ${r.crc.asked}, SET_CRC sent ${r.crc.sent.length}× (${r.crc.sent.map((w) => w.map(hex).join("")).join(" ") || "none"}), ` +
+        `client mode ${r.crc.mode}, pill "${r.crc.pill}", failures at connect ${r.crc.failures}`,
+    );
+  }
   const c = r.checks;
   if (c) {
     const e = (x) => x?.error && `error: ${x.error}`;

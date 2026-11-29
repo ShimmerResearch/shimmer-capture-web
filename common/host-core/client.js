@@ -285,6 +285,8 @@ export class HostCoreShimmerClient {
    * @param {object} opts.sdk the web SDK namespace, for its display helpers
    * @param {object} [opts.meter] the engine meter (`engine-meter.js`)
    * @param {string} [opts.description] the link, for the library: "BLE", "Classic"
+   * @param {number} [opts.crcMode] the link CRC the page asks for once
+   *   connected (its "Link CRC"): 0 off, 1 or 2 bytes
    */
   constructor(opts) {
     this.transport = opts.transport;
@@ -318,6 +320,11 @@ export class HostCoreShimmerClient {
     this._handshakeCopiesStale();
     this._factoryTest = null;
     this._closing = false;
+    /* The page's link CRC, which the handshake turns on itself (ABI 28), so
+       that the page's SET_CRC straight after it is not a second one, and "off"
+       leaves the link off rather than at the handshake's 1 byte. */
+    this._crcChoice = [0, 1, 2].includes(opts.crcMode) ? opts.crcMode : null;
+    this._crcFresh = false;
   }
 
   /* What the handshake read moments ago, which the page's connect sequence
@@ -366,6 +373,8 @@ export class HostCoreShimmerClient {
          it in the handshake and before a log start, as the Java driver does
          (ABI 27; an older library ignores this). */
       autoClock: false,
+      // The page's link CRC from the handshake on (ABI 28; above).
+      ...(this._crcChoice !== null && { handshakeCrcMode: this._crcChoice }),
     });
     this._status("connecting (host-core engine)…");
     const t0 = performance.now();
@@ -376,6 +385,11 @@ export class HostCoreShimmerClient {
     this._dumpFresh = true;
     this._inquiryFresh = true;
     this._statusFresh = true;
+    /* A library before ABI 28 ignores handshakeCrcMode and turns on 1 byte,
+       and then the page's own setCrcMode goes to the device as before. */
+    this._crcFresh =
+      this._crcChoice !== null &&
+      this.session.protocol.handshakeCrcMode === this._crcChoice;
     this._staleLnAccelWarned = false;
     this._status(
       `host-core handshake ${this._handshakeMs.toFixed(0)} ms: ${this.session.identity}`,
@@ -606,6 +620,14 @@ export class HostCoreShimmerClient {
   }
 
   async setCrcMode(mode) {
+    /* The page sets its link CRC once, straight after connecting. The
+       handshake turned that mode on already (connect): answered from it, so
+       SET_CRC is sent once, as on the web SDK. Only the first call, and only
+       if the link is in that mode: where the firmware took 1 byte for the 2
+       asked, the call goes on and is refused, as it was. */
+    const fresh = this._crcFresh;
+    this._crcFresh = false;
+    if (fresh && this.crcMode === mode) return;
     if (typeof this.session.setCrcMode === "function") {
       const r = await this.session.setCrcMode(mode);
       if (!r.complete) throw new Error(r.message || "the CRC mode was refused");
