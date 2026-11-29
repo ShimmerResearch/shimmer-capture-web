@@ -378,7 +378,12 @@ export class HostCoreShimmerClient {
     });
     this._status("connecting (host-core engine)…");
     const t0 = performance.now();
-    await this.session.start();
+    this._inHandshake = true;
+    try {
+      await this.session.start();
+    } finally {
+      this._inHandshake = false;
+    }
     this._handshakeMs = performance.now() - t0;
     this._configFresh = true;
     this._batteryFresh = true;
@@ -1678,7 +1683,12 @@ export class HostCoreShimmerClient {
   _onEvent(e) {
     const { EventType } = this._api;
     if (this._listeners) for (const l of this._listeners) l(e);
-    if (e.type === EventType.STATUS) {
+    if (e.type === EventType.DISCARDED && this._inHandshake) {
+      /* What the handshake went on without, such as the pressure sensor's
+         coefficients from a firmware that will not serve them (pressure and
+         temperature then stream raw only), as the web SDK reports it. */
+      this._status(`host-core: ${e.message}`);
+    } else if (e.type === EventType.STATUS) {
       /* The page's handler is for news, as the web SDK's is: a status the
          firmware pushed unasked, or a keep-alive read's that changed. Not the
          answer to getStatus, which goes to its own caller. The library reads

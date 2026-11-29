@@ -171,6 +171,9 @@ export class CoreFrame {
  *   and so the page's recording columns, follow the packet. Without it, the
  *   library's order stands.
  */
+/** Channels whose calibrated value needs the pressure sensor's coefficients. */
+const RAW_ONLY_WITHOUT_COEFFICIENTS = new Set(["PRESSURE", "TEMPERATURE"]);
+
 export function createFrameBuilder(channels, Format, timeline, packetOrder) {
   const raws = [];
   const cals = [];
@@ -257,6 +260,17 @@ export function createFrameBuilder(channels, Format, timeline, packetOrder) {
       }
       for (let k = 0; k < plan.length; k++) {
         const p = plan[k];
+        /* The library gives NaN for a pressure or temperature it cannot
+           compensate: no coefficients, because the firmware would not serve
+           them (shimmer-host-core DEV-1614) or a blank block. The web SDK
+           leaves the cal field out then, so the channel streams raw-only. */
+        if (
+          p.kind === "cal" &&
+          RAW_ONLY_WITHOUT_COEFFICIENTS.has(p.name) &&
+          !Number.isFinite(values[p.i])
+        ) {
+          continue;
+        }
         f.push({
           name: p.name,
           value: values[p.i],
