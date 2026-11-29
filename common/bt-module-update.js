@@ -10,7 +10,9 @@
  *
  * How the update reaches the module: the Shimmer3R's MCU cannot reflash it,
  * so the page talks to the module's own OTA service over the BLE connection
- * the sensor is already on (`Shimmer3RClient.updateBtModuleFirmware`). That
+ * the sensor is already on (`Shimmer3RClient.updateBtModuleFirmware`; on the
+ * host-core engine, shimmer-host-core's `updateModule` through
+ * `HostCoreShimmerClient`, DEV-1602). That
  * service is only reachable over BLE, so on a Classic Bluetooth or USB link
  * the panel offers to reconnect over BLE instead — one device-picker click.
  *
@@ -514,7 +516,12 @@ export function createBtModuleUpdate(host, opts) {
           render();
         },
         onLog: (m) => log.log?.(`[if820 ota] ${m}`),
-        onRetry: ({ fromChunkSize, toChunkSize, reconnecting }) => {
+        onRetry: ({
+          fromChunkSize,
+          toChunkSize,
+          reconnecting,
+          sessionEnded,
+        }) => {
           log.warn?.(
             `Bluetooth module update: ${fromChunkSize}-byte writes ` +
               `${reconnecting ? "stalled the link" : "were refused"}; ` +
@@ -522,7 +529,11 @@ export function createBtModuleUpdate(host, opts) {
               (reconnecting ? " after reconnecting" : ""),
           );
           linkMayDrop = true;
-          if (reconnecting) sdkReconnecting = true;
+          /* The web SDK reconnects this same client, so the page keeps its
+             session through the drop. The host-core engine reconnects only
+             the update's own channel: its session ended with the drop, as at
+             the module's restart, and the page has already let it go. */
+          if (reconnecting && !sessionEnded) sdkReconnecting = true;
           /* The SDK drops and re-opens the link on the device itself, which
              the device listener counts as a drop. The mock re-opens a
              scripted device the page never sees, so there is nothing to
@@ -565,8 +576,10 @@ export function createBtModuleUpdate(host, opts) {
       log[cancelled ? "warn" : "error"]?.(
         `Bluetooth module update ${cancelled ? "cancelled" : "failed"}: ${failure}`,
       );
-      /* The SDK says so when VERIFY had already been written. */
-      mayHaveCommitted = /may already have accepted/i.test(failure);
+      /* Either engine says so when VERIFY had already been written: the web
+         SDK "may already have accepted", shimmer-host-core "may already have
+         taken". */
+      mayHaveCommitted = /may already have (accepted|taken)/i.test(failure);
       phase = cancelled ? "available" : "failed";
       statusText = "Finishing up…";
       render();
@@ -821,6 +834,12 @@ export function createBtModuleUpdate(host, opts) {
         phase === "restarting" ||
         (phase === "updating" && (transferDone || linkMayDrop))
       );
+    },
+    /** True when a link drop now came before the whole image was sent, so it
+     * is not the module restarting: the update dropping a link that stalled
+     * (it reconnects by itself), or the link lost under it (it says so). */
+    get dropBeforeImageSent() {
+      return phase === "updating" && !transferDone && linkMayDrop;
     },
     get manifestError() {
       return manifestError;

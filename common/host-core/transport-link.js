@@ -17,12 +17,18 @@
 export class TransportLink {
   /**
    * @param {object} transport a web SDK ShimmerTransport (possibly tapped)
-   * @param {{name?: string, description?: string}} [opts]
+   * @param {object} [opts]
+   * @param {string} [opts.name]
+   * @param {string} [opts.description]
+   * @param {() => object|null} [opts.moduleUpdate] the Bluetooth module's
+   *   update channel on this link's device, or null where it has none
+   *   (`HostCoreShimmerClient`'s, over the library's own channel)
    */
   constructor(transport, opts = {}) {
     this.transport = transport;
     this.description = opts.description ?? "link";
     this._name = opts.name ?? null;
+    this._moduleUpdate = opts.moduleUpdate ?? null;
     this._offs = [];
     this._closed = false;
   }
@@ -67,9 +73,11 @@ export class TransportLink {
     }
   }
 
-  /** The Bluetooth module's update channel: not reached through this link yet. */
+  /** The Bluetooth module's update channel on the same device (bindings/HOST.md
+   * in shimmer-host-core), from whoever built this link; null where there is
+   * none, which a Classic link never has. */
   moduleUpdate() {
-    return null;
+    return this._moduleUpdate?.() ?? null;
   }
 
   _unsubscribe() {
