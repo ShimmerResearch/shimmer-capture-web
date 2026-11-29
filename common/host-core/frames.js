@@ -351,6 +351,12 @@ export function createTimeline() {
       };
       anchor = null;
     },
+    /** The device's clock was set: a reading taken before it no longer says
+     * where the counter is, so nothing is anchored until the next one. */
+    forget() {
+      request = null;
+      anchor = null;
+    },
     /** A new stream: its first sample binds the anchor again. */
     reset() {
       anchor = null;

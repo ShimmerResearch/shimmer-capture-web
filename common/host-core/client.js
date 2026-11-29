@@ -227,6 +227,11 @@ export class HostCoreShimmerClient {
       onEvent: (e) => this._onEvent(e),
       onSample: (values) => this._onSample(values),
       onEnded: (reason) => this._onEnded(reason),
+      /* The page leaves the device's clock alone unless its user presses
+         "Set device clock", as the web SDK does. The library otherwise sets
+         it in the handshake and before a log start, as the Java driver does
+         (ABI 27; an older library ignores this). */
+      autoClock: false,
     });
     this._status("connecting (host-core engine)…");
     const t0 = performance.now();
@@ -616,15 +621,24 @@ export class HostCoreShimmerClient {
     }
   }
 
+  /** Sets the device's clock to `unixMs`: SET_RWC with that time, as the Java
+   * driver writes one (ABI 27's setRealTimeClock(atMs)). An older library
+   * sets only this host's now, so a time far from it is a gap there. */
   async setRtcTime(unixMs) {
-    if (Math.abs(unixMs - Date.now()) > 1000) {
+    if (typeof this.session.protocol.setRealTimeClockAt === "function") {
+      await this.session.setRealTimeClock(Math.round(unixMs));
+    } else if (Math.abs(unixMs - Date.now()) > 1000) {
       throw gap("setRtcTime", GAPS.library.setRtcTime);
+    } else {
+      await this.session.setRealTimeClock();
     }
-    await this.session.setRealTimeClock();
+    // The stream clock waits for the next clock read (createTimeline).
+    this._timeline.forget();
   }
 
-  async writeRtcFromHostTime() {
-    await this.session.setRealTimeClock();
+  async writeRtcFromHostTime(unixMs) {
+    if (Number.isFinite(unixMs)) await this.setRtcTime(unixMs);
+    else await this.session.setRealTimeClock();
   }
 
   // --- The configuration -----------------------------------------------------------------------
@@ -848,11 +862,17 @@ export class HostCoreShimmerClient {
    * calibration editor renders.
    */
   async readCalibDump() {
-    const p = this.session?.protocol;
+    const s = this.session;
+    const p = s?.protocol;
     if (!p || !("calibrationDump" in p)) {
       throw gap("readCalibDump", GAPS.library.readCalibDump);
     }
-    const bytes = p.calibrationDump;
+    /* Read from the device each time, as the web SDK does, where the library
+       can (ABI 27's readCalibrationDump); otherwise the dump it last read. */
+    const bytes =
+      typeof s.readCalibrationDump === "function"
+        ? await s.readCalibrationDump()
+        : p.calibrationDump;
     if (!bytes) {
       throw new Error(
         "the device gave no calibration dump: none was read, or its length is unusable (an erased dump)",
@@ -1105,8 +1125,37 @@ export class HostCoreShimmerClient {
 
   // --- The factory test ------------------------------------------------------------------------
 
+  /**
+   * The firmware's factory test, as the web SDK's runFactoryTest: resolves
+   * with the report. With ABI 27 its text reaches `opts.onChunk` as it
+   * prints, and `opts.signal` stops the wait at once: the sensor goes on
+   * printing, the library swallows the rest, and `whenFactoryTestIdle()`
+   * resolves once it is READY again. An older library gives the report in one
+   * piece at the end, and cannot stop waiting.
+   */
   async runFactoryTest(type, opts = {}) {
     const { EventType } = this._api;
+    if (EventType.FACTORY_TEST_REPORT_TEXT !== undefined) {
+      let aggregate = "";
+      try {
+        const r = await this.session.factoryTest(type, {
+          onText: (text) => {
+            aggregate += text;
+            opts.onChunk?.(text, aggregate);
+          },
+          signal: opts.signal ?? undefined,
+        });
+        return r.report;
+      } catch (e) {
+        if (opts.signal?.aborted) {
+          throw new DOMException(
+            "the factory test was cancelled",
+            "AbortError",
+          );
+        }
+        throw e;
+      }
+    }
     let seen = "";
     const off = this._listen((e) => {
       if (e.type === EventType.FACTORY_TEST_RESULT && e.factoryTest?.report) {
@@ -1129,6 +1178,10 @@ export class HostCoreShimmerClient {
   }
 
   async whenFactoryTestIdle() {
+    if (typeof this.session?.whenFactoryTestIdle === "function") {
+      await this.session.whenFactoryTestIdle();
+      return;
+    }
     await this._factoryTest;
   }
 
