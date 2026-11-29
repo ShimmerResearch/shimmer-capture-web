@@ -353,12 +353,30 @@ export class HostCoreShimmerClient {
 
   async startStreamingAndLogging() {
     this._frameBuilder().resetTimeline();
-    const { State } = this._api;
-    await this._step(
+    const { State, EventType } = this._api;
+    /* Started once STREAMING; refused (NACK) with a LOGGING_RESULT that is
+       not complete, the device staying READY. */
+    const refused = await this._step(
       () =>
-        this._waitForState([State.STREAMING], "the stream and log to start"),
+        this.session.wait(
+          STEP_MS,
+          "the stream and log to start",
+          (event, resolve) => {
+            if (
+              event?.type === EventType.LOGGING_RESULT &&
+              event.values?.[0] === 0
+            ) {
+              resolve(event);
+              return true;
+            }
+            if (this.session.state !== State.STREAMING) return false;
+            resolve(null);
+            return true;
+          },
+        ),
       () => this.session.protocol.startStreamingAndLogging(),
     );
+    if (refused) throw this._logStartError("START_SDBT", refused.message);
   }
 
   async stopStreamingAndLogging() {
@@ -371,8 +389,24 @@ export class HostCoreShimmerClient {
 
   async startLogging() {
     const r = await this.session.startLogging();
-    if (!r.complete)
-      throw new Error(r.message || "the device refused the log start");
+    if (!r.complete) throw this._logStartError("START_LOGGING", r.message);
+  }
+
+  /** A log start that did not happen: a refusal (NACK, which the firmware
+   * sends for a log it cannot carry out) as the web SDK's
+   * LogStartRefusedError, which the page words as such; anything else (no
+   * ACK) as it came. */
+  _logStartError(command, message) {
+    if (/\bNACK\b/.test(message ?? "")) {
+      const Refused = this._sdk.LogStartRefusedError;
+      if (Refused) return new Refused(command);
+      const e = new Error(
+        `The sensor refused to start an SD log (${command} NACKed).`,
+      );
+      e.name = "LogStartRefusedError";
+      return e;
+    }
+    return new Error(message || "the device did not acknowledge the log start");
   }
 
   async stopLogging() {
