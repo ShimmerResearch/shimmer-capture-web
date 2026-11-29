@@ -314,8 +314,22 @@ export class HostCoreShimmerClient {
     this._timeline = createTimeline();
     this._statusReads = 0;
     this._configFresh = false;
+    this._batteryFresh = false;
+    this._handshakeCopiesStale();
     this._factoryTest = null;
     this._closing = false;
+  }
+
+  /* What the handshake read moments ago, which the page's connect sequence
+     reads again straight after: the first read of each is answered from the
+     handshake's, so the connect sends each command once, as on the web SDK.
+     A write, or a stream or log started or stopped, makes them stale, and
+     every read after the first goes to the device. The battery and the
+     configuration have their own flags (_batteryFresh, _configFresh). */
+  _handshakeCopiesStale() {
+    this._dumpFresh = false;
+    this._inquiryFresh = false;
+    this._statusFresh = false;
   }
 
   // --- The link --------------------------------------------------------------------------------
@@ -359,6 +373,9 @@ export class HostCoreShimmerClient {
     this._handshakeMs = performance.now() - t0;
     this._configFresh = true;
     this._batteryFresh = true;
+    this._dumpFresh = true;
+    this._inquiryFresh = true;
+    this._statusFresh = true;
     this._staleLnAccelWarned = false;
     this._status(
       `host-core handshake ${this._handshakeMs.toFixed(0)} ms: ${this.session.identity}`,
@@ -448,9 +465,13 @@ export class HostCoreShimmerClient {
 
   async inquiry() {
     const s = this.session;
-    // A library with a re-inquiry sends INQUIRY again; otherwise this answers
-    // from the inquiry the handshake, or the last configuration write, made.
-    if (typeof s.inquire === "function") await s.inquire();
+    /* A library with a re-inquiry sends INQUIRY again, except for the first
+       call after the handshake, which inquired moments ago. Otherwise this
+       answers from the inquiry the handshake, or the last configuration
+       write, made. */
+    const fresh = this._inquiryFresh;
+    this._inquiryFresh = false;
+    if (!fresh && typeof s.inquire === "function") await s.inquire();
     const fb = this._frameBuilder();
     const p = s.protocol;
     const packet = /packet size (\d+)/.exec(s.identity ?? "");
@@ -484,15 +505,18 @@ export class HostCoreShimmerClient {
   }
 
   async startStreaming() {
+    this._handshakeCopiesStale();
     this._frameBuilder().resetTimeline();
     await this.session.startStreaming();
   }
 
   async stopStreaming() {
+    this._handshakeCopiesStale();
     await this.session.stopStreaming();
   }
 
   async startStreamingAndLogging() {
+    this._handshakeCopiesStale();
     this._frameBuilder().resetTimeline();
     if (typeof this.session.startStreamingAndLogging === "function") {
       // ABI 26's session: resolves once STREAMING, rejects with a refusal's
@@ -531,6 +555,7 @@ export class HostCoreShimmerClient {
   }
 
   async stopStreamingAndLogging() {
+    this._handshakeCopiesStale();
     if (typeof this.session.stopStreamingAndLogging === "function") {
       await this.session.stopStreamingAndLogging();
       return;
@@ -543,6 +568,7 @@ export class HostCoreShimmerClient {
   }
 
   async startLogging() {
+    this._handshakeCopiesStale();
     const r = await this.session.startLogging();
     if (!r.complete) throw this._logStartError("START_LOGGING", r.message);
   }
@@ -565,6 +591,7 @@ export class HostCoreShimmerClient {
   }
 
   async stopLogging() {
+    this._handshakeCopiesStale();
     const r = await this.session.stopLogging();
     if (!r.complete)
       throw new Error(r.message || "the device refused the log stop");
@@ -618,6 +645,11 @@ export class HostCoreShimmerClient {
   // --- Status and battery ----------------------------------------------------------------------
 
   async getStatus() {
+    /* The handshake read the status moments ago: the first read after it is
+       answered from that, as the first battery read is. */
+    const fresh = this._statusFresh ? this.session.status : null;
+    this._statusFresh = false;
+    if (fresh) return { ...fresh, raw: this._statusBytes() };
     this._statusReads++;
     try {
       const st = await this.session.readStatus();
@@ -789,6 +821,7 @@ export class HostCoreShimmerClient {
   /** `data` put into the configuration at `address` and written as a whole
    * configuration write is (the library's writeConfigurationMemory). */
   async writeInfoMem(address, data) {
+    this._handshakeCopiesStale();
     const { EventType } = this._api;
     const r = await this._step(
       () =>
@@ -823,6 +856,7 @@ export class HostCoreShimmerClient {
   }
 
   async writeInfoMemBytes(bytes) {
+    this._handshakeCopiesStale();
     const r = await this.session.writeConfiguration(bytes);
     this._framesFor = null;
     if (!r.complete)
@@ -854,6 +888,7 @@ export class HostCoreShimmerClient {
     const regs = new Uint8Array(20);
     regs.set(exg1, 0);
     regs.set(exg2, 10);
+    this._handshakeCopiesStale();
     const r = await this.session.writeExgRegisters(regs);
     this._framesFor = null;
     if (!r.complete)
@@ -989,12 +1024,14 @@ export class HostCoreShimmerClient {
   // --- Calibration -----------------------------------------------------------------------------
 
   /**
-   * The device's calibration dump, `{bytes, dump}` as the web SDK gives it,
-   * from the library's calibrationDump (ABI 26): the dump as the library last
-   * read it, at the handshake or in the read-back after a dump or
-   * configuration write. The web SDK reads it again on each call; the library
-   * holds the last read. `dump` is the web SDK's parse of the bytes, which the
-   * calibration editor renders.
+   * The device's calibration dump, `{bytes, dump}` as the web SDK gives it.
+   * Read from the device each time, as the web SDK does, where the library
+   * can (ABI 27's readCalibrationDump), except the first time after the
+   * handshake (_handshakeCopiesStale). Otherwise it is the library's
+   * calibrationDump (ABI 26): the dump as the library last read it, at the
+   * handshake or in the read-back after a dump or configuration write.
+   * `dump` is the web SDK's parse of the bytes, which the calibration editor
+   * renders.
    */
   async readCalibDump() {
     const s = this.session;
@@ -1002,12 +1039,16 @@ export class HostCoreShimmerClient {
     if (!p || !("calibrationDump" in p)) {
       throw gap("readCalibDump", GAPS.library.readCalibDump);
     }
-    /* Read from the device each time, as the web SDK does, where the library
-       can (ABI 27's readCalibrationDump); otherwise the dump it last read. */
+    /* The handshake read the dump moments ago: the first read after it is
+       answered from that, as the first battery and configuration reads are,
+       so the connect reads it once, as it does on the web SDK. */
+    const fresh = this._dumpFresh ? p.calibrationDump : null;
+    this._dumpFresh = false;
     const bytes =
-      typeof s.readCalibrationDump === "function"
+      fresh ??
+      (typeof s.readCalibrationDump === "function"
         ? await s.readCalibrationDump()
-        : p.calibrationDump;
+        : p.calibrationDump);
     if (!bytes) {
       throw new Error(
         "the device gave no calibration dump: none was read, or its length is unusable (an erased dump)",
@@ -1028,6 +1069,7 @@ export class HostCoreShimmerClient {
     if (typeof s?.writeCalibrationDump !== "function") {
       throw gap("writeCalibDump", GAPS.library.writeCalibDump);
     }
+    this._handshakeCopiesStale();
     const r = await s.writeCalibrationDump(new Uint8Array(bytes));
     if (!r.complete) {
       throw new Error(
