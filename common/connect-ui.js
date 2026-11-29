@@ -116,6 +116,7 @@ const CANCELLED = "connect cancelled";
  *   readonly connecting: boolean,
  *   setConnected: (on: boolean, label?: string) => void,
  *   setReconnecting: (label: string|null, mode?: string|null) => void,
+ *   setOwnConnect: (label: string|null) => void,
  *   setLocked: (reason: string|null) => void,
  *   support: object,
  *   connectFailureHints: (mode: string, err: unknown) => string[],
@@ -176,6 +177,13 @@ export function createConnectController(cfg) {
   let reconnectLabel = null;
   /** @type {string|null} */
   let reconnectMode = null;
+  /**
+   * A connect the page runs itself, outside `connectVia` (the mock link), by
+   * the label it shows; null when none runs. Shown as a connect in progress,
+   * so Disconnect reads "Cancel"; the page routes that click itself.
+   * @type {string|null}
+   */
+  let ownConnectLabel = null;
   /** Guards the disconnect path against firing twice for one drop. */
   let disconnectReported = false;
   /** Detach the SDK disconnect subscription, when it returned one. */
@@ -223,7 +231,8 @@ export function createConnectController(cfg) {
     const activeMode = on ? (session?.mode ?? null) : null;
     for (const { mode, el, capable } of linkButtons()) {
       if (!el) continue;
-      el.disabled = on || connecting || !!lockReason || !capable;
+      el.disabled =
+        on || connecting || !!ownConnectLabel || !!lockReason || !capable;
       el.title = lockReason ?? (capable ? "" : incapableNote(mode));
       /* The link in use is the one button marked; at rest none is. A link
        * being brought back stays marked between the reconnect's tries too,
@@ -251,7 +260,8 @@ export function createConnectController(cfg) {
        * during one: the same rule as the Verisense console. Not otherwise
        * while the link is locked: the lock's owner is the one connecting. */
       const reconnecting = !on && !!reconnectLabel;
-      const canCancel = reconnecting || (connecting && !lockReason);
+      const canCancel =
+        reconnecting || ((connecting || !!ownConnectLabel) && !lockReason);
       els.disconnect.textContent = canCancel ? "Cancel" : "Disconnect";
       els.disconnect.disabled = canCancel ? false : !on || !!lockReason;
       els.disconnect.title = reconnecting
@@ -271,6 +281,9 @@ export function createConnectController(cfg) {
       } else if (connecting) {
         state = "connecting";
         text = `connecting via ${MODE_LABELS[pendingMode] ?? pendingMode}…`;
+      } else if (ownConnectLabel) {
+        state = "connecting";
+        text = `connecting via ${ownConnectLabel}…`;
       }
       els.pill.textContent = text;
       els.pill.dataset.linkState = state;
@@ -720,6 +733,17 @@ export function createConnectController(cfg) {
     setReconnecting(label, mode = null) {
       reconnectLabel = label || null;
       reconnectMode = reconnectLabel ? mode : null;
+      render();
+    },
+    /**
+     * Say a connect the page runs itself (the mock link) is under way over the
+     * link `label` names, or, with `null`, that it has ended. While set and the
+     * link is down, the pill reads "connecting via …" and Disconnect reads
+     * "Cancel" and is enabled; the page handles that click. `connecting` stays
+     * false, since `cancelConnect` has nothing of its own to stop.
+     */
+    setOwnConnect(label) {
+      ownConnectLabel = label || null;
       render();
     },
     /**

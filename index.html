@@ -1448,6 +1448,7 @@
         HostCoreShimmerClient,
         hostCoreGaps,
       } from "./common/host-core/client.js";
+      import { HostCoreDockClient } from "./common/host-core/dock-client.js";
       import {
         createEngineMeter,
         formatEngineSnapshot,
@@ -1660,8 +1661,8 @@
       /**
        * The engine behind the Bluetooth links: the web SDK's Shimmer3RClient,
        * or, with ?engine=core, shimmer-host-core's library through
-       * `HostCoreShimmerClient`. USB stays on the web SDK's dock client either
-       * way, for now.
+       * `HostCoreShimmerClient`, and the USB-C / dock link through
+       * `HostCoreDockClient`.
        *
        * A library that will not load leaves the page on the web SDK, saying
        * so, rather than leaving it with no engine at all.
@@ -2083,6 +2084,18 @@
       let reconnect = null;
       /** Mock link only: connects the scripted sensor; see setUpMock. */
       let connectMock = null;
+      /**
+       * The mock link's client while its connect has not yet resolved, else
+       * null. The real links' connect is the controller's, whose Cancel puts the
+       * link down; the mock connects its own client, so Disconnect closes it
+       * from here. On host-core the whole handshake (identity, configuration,
+       * calibration dump, inquiry) runs inside that connect (DEV-1602).
+       */
+      let mockConnecting = null;
+      /** Set when Disconnect closed `mockConnecting`'s link. */
+      let mockConnectCancelled = false;
+      /** Set when `mockConnecting`'s link dropped, which the drop reported. */
+      let mockConnectDropped = false;
       /**
        * Mock link only: the module version the scripted sensor reports after
        * a mock Bluetooth module update, which outlives the reconnect the way
@@ -6734,7 +6747,12 @@
           usb: () => {
             const transport = tapTransport(new sdk.WebSerialTransport());
             return {
-              client: new sdk.WiredShimmerClient({ transport }),
+              /* The dock protocol on the engine chosen: the library's
+                       DockSession with ?engine=core (DEV-1602). */
+              client:
+                engine === "core"
+                  ? new HostCoreDockClient({ transport, core: hostCore, sdk })
+                  : new sdk.WiredShimmerClient({ transport }),
               transport,
             };
           },
@@ -8206,8 +8224,22 @@
             mockClient.onStatus = (m) => {
               if (echoSdkStatus()) log.log(m);
             };
-            mockClient.onDisconnect = (r) => onDisconnected(r);
-            await mockClient.connect();
+            mockClient.onDisconnect = (r) => {
+              /* A drop during the connect itself is reported here, once: the
+                       connect then ends as stopped, not failed (DEV-1524). */
+              if (mockConnecting === mockClient) mockConnectDropped = true;
+              onDisconnected(r);
+            };
+            mockConnecting = mockClient;
+            mockConnectDropped = false;
+            mockConnectCancelled = false;
+            connect.setOwnConnect("mock");
+            try {
+              await mockClient.connect();
+            } finally {
+              mockConnecting = null;
+              connect.setOwnConnect(null);
+            }
             connect.setConnected(true, "mock");
             // As a real link's onConnected does (DEV-1520).
             if (!reconnect) showToast("Connected via mock", "ok");
@@ -8223,7 +8255,18 @@
             if (finished) log.log("mock sensor connected");
             return finished;
           } catch (err) {
-            log.error(`mock connect failed: ${err?.message ?? err}`);
+            if (mockConnectCancelled || mockConnectDropped) {
+              /* Disconnect, or a drop, during the connect itself: stopped, as
+                       the connect sequence says when the link goes part-way
+                       through, not failed (DEV-1524). */
+              mockConnectCancelled = false;
+              mockConnectDropped = false;
+              log.log(
+                "the connect sequence stopped: the link was closed before it finished",
+              );
+            } else {
+              log.error(`mock connect failed: ${err?.message ?? err}`);
+            }
             connect.setConnected(false);
             return false;
           } finally {
@@ -8409,6 +8452,18 @@
         if (recorder.active) await stopRecording();
         if (connect.session) {
           await connect.disconnect();
+        } else if (mockConnecting) {
+          /* The mock's connect is still running: close its link, and the
+                   connect ends as stopped (connectMock). */
+          const pending = mockConnecting;
+          mockConnecting = null;
+          mockConnectCancelled = true;
+          try {
+            await pending.disconnect();
+          } catch (err) {
+            log.warn(`disconnect reported an error: ${err?.message ?? err}`);
+          }
+          connect.setConnected(false);
         } else if (client) {
           // The mock path connects its own client, so the controller has no
           // session to close.

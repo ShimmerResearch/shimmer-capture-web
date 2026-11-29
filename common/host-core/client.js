@@ -52,6 +52,40 @@ function gap(member, why) {
   return new HostCoreGapError(member, why);
 }
 
+/**
+ * Why the firmware would not run this factory test suite, or null when it
+ * does. The library ends the session on a suite the firmware does not run
+ * (its `runs_factory_test_suite`, which the C ABI does not offer), so the
+ * clients ask first: 0 to 2 on every release the library takes, and 3, the LED
+ * states, from Shimmer3R LogAndStream v1.00.031 and Shimmer3 v1.00.005
+ * (log-and-stream-common `Test/shimmer_test.c`).
+ *
+ * @param {object} id the library's deviceIdentity
+ * @param {number} suite
+ */
+export function factoryTestSuiteProblem(id, suite) {
+  if (!Number.isInteger(suite) || suite < 0 || suite > 3) {
+    return `suite ${suite} is not a factory test suite (0 to 3)`;
+  }
+  if (suite < 3) return null;
+  const v = [id.firmwareMajor, id.firmwareMinor, id.firmwareInternal];
+  const need = id.hardwareVersion === 10 ? [1, 0, 31] : [1, 0, 5];
+  const atLeast =
+    v[0] !== need[0]
+      ? v[0] > need[0]
+      : v[1] !== need[1]
+        ? v[1] > need[1]
+        : v[2] >= need[2];
+  return atLeast
+    ? null
+    : `the LED states suite came with LogAndStream v${need[0]}.${String(need[1]).padStart(2, "0")}.${String(need[2]).padStart(3, "0")}`;
+}
+
+/** Counts a gap met by another host-core client (dock-client.js). */
+export function hostCoreGapNote(member, why) {
+  gap(member, why);
+}
+
 /** The members this adapter leaves as gaps, and why: listed so they can be
  * reported before anything calls them. */
 export const GAPS = Object.freeze({
@@ -1363,6 +1397,8 @@ export class HostCoreShimmerClient {
    */
   async runFactoryTest(type, opts = {}) {
     const { EventType } = this._api;
+    const problem = factoryTestSuiteProblem(this._identity(), type);
+    if (problem) throw new Error(`the factory test was not run: ${problem}`);
     if (EventType.FACTORY_TEST_REPORT_TEXT !== undefined) {
       let aggregate = "";
       try {
