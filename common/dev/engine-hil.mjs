@@ -15,16 +15,27 @@
  * `DeviceAccess.selectPrompt` picks the unit named.
  *
  * For each engine it opens the page with ?engine=, connects the unit through
- * Connect BLE, streams for --seconds at the rate the unit is configured for,
- * stops, runs the firmware's data-rate test for --rate-test seconds, and
- * disconnects. It reports what the page shows (rate, loss, frames), the engine
- * meter's figures (common/engine-meter.js), the connect time, the throughput,
- * and every error, warning and host-core gap the page logged.
+ * Connect BLE, and checks the device's answers (below). It then streams for
+ * --seconds at the rate the unit is configured for, stops, runs the firmware's
+ * data-rate test for --rate-test seconds, and disconnects. It reports what the
+ * page shows (rate, loss, frames), the engine meter's figures
+ * (common/engine-meter.js), the connect time, the throughput, and every error,
+ * warning and host-core gap the page logged.
  *
- * It writes no configuration. On the host-core engine the library's handshake
- * sets the device's clock from this PC, as the Java driver's does, unless the
- * device is logging; on the web SDK it is left alone. The PC's Bluetooth
- * adapter is shared with the other HILs: claim it first.
+ * The checks, which --no-checks skips:
+ * - the commands the page wrote over GATT, and whether any was SET_RWC (0x8F);
+ * - the device's clock against this PC's (getRtcTime);
+ * - the calibration dump read fresh (readCalibDump), and its bytes' hash;
+ * - a re-inquiry's channel IDs (inquiry);
+ * - the factory test's report as it prints (runFactoryTest), then the same
+ *   suite cancelled after 3 s and the wait until the device is idle again
+ *   (whenFactoryTestIdle). --factory picks the suite, by its value; 0 skips it.
+ *   The default is LEDS (1), which only lights the LEDs. MAIN and ICS also
+ *   write and restore a test pattern in the expansion board's EEPROM.
+ *
+ * It writes no configuration and leaves the device's clock alone, on both
+ * engines. The PC's Bluetooth adapter is shared with the other HILs: claim it
+ * first.
  */
 
 import { spawn } from "node:child_process";
@@ -47,6 +58,8 @@ const { values: opts } = parseArgs({
     },
     json: { type: "string" },
     "chooser-s": { type: "string", default: "40" },
+    "no-checks": { type: "boolean", default: false },
+    factory: { type: "string", default: "1" },
     // The page's mock sensor instead of a unit, with its URL options, e.g.
     // --mock "rate=1024&sensors=0x0430E7": the same run with no hardware.
     mock: { type: "string" },
@@ -139,6 +152,25 @@ listeners.add((msg) => {
 await send("Page.enable");
 await send("Runtime.enable");
 await send("DeviceAccess.enable");
+// Every GATT write the page makes, on either engine: its time, its length and
+// its first bytes. The mock link writes none.
+await send("Page.addScriptToEvaluateOnNewDocument", {
+  source: `(() => {
+    const log = (window.__gattTx = []);
+    const P = globalThis.BluetoothRemoteGATTCharacteristic?.prototype;
+    if (!P) return;
+    for (const m of ["writeValue", "writeValueWithResponse", "writeValueWithoutResponse"]) {
+      const orig = P[m];
+      if (typeof orig !== "function") continue;
+      P[m] = function (value) {
+        const u8 = value instanceof ArrayBuffer ? new Uint8Array(value)
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        log.push({ t: Date.now(), n: u8.length, head: Array.from(u8.slice(0, 4)) });
+        return orig.apply(this, arguments);
+      };
+    }
+  })();`,
+});
 
 const logLines = () =>
   evaluate(
@@ -156,9 +188,62 @@ async function until(test, ms, what) {
     if (await test().catch(() => false)) return;
   }
   const tail = (await logLines().catch(() => [])).slice(-4).join(" / ");
+  // `what` may be a function, for a description that changes while waiting.
+  const label = typeof what === "function" ? what() : what;
   throw new Error(
-    `timed out after ${ms / 1000} s waiting for ${what}; the log: ${tail}`,
+    `timed out after ${ms / 1000} s waiting for ${label}; the log: ${tail}`,
   );
+}
+
+/** The device's answers, on the live client, each caught on its own. */
+async function deviceChecks() {
+  const c = "window.__captureClient";
+  const checks = {};
+  const attempt = async (name, expression) => {
+    checks[name] = await evaluate(expression).catch((e) => ({
+      error: e.message,
+    }));
+  };
+  await attempt(
+    "clock",
+    `(async () => { const t0 = Date.now(); const r = await ${c}.getRtcTime();
+      const t1 = Date.now(); return { offsetMs: r.unixMs - (t0 + t1) / 2, rttMs: t1 - t0 }; })()`,
+  );
+  await attempt(
+    "dump",
+    `(async () => { const r = await ${c}.readCalibDump(); let h = 2166136261;
+      for (const x of r.bytes) h = Math.imul(h ^ x, 16777619) >>> 0;
+      return { length: r.bytes.length, fnv1a: h.toString(16), parsed: !!r.dump }; })()`,
+  );
+  await attempt(
+    "inquiry",
+    `(async () => { const r = await ${c}.inquiry();
+      return { channelIds: Array.from(r.channelIds ?? []), bufferSize: r.bufferSize,
+        samplingRateHz: r.samplingRateHz }; })()`,
+  );
+  const suite = Number(opts.factory);
+  if (suite > 0) {
+    await attempt(
+      "factory",
+      `(async () => { const t0 = performance.now(); let first = null; let chunks = 0;
+        const text = await ${c}.runFactoryTest(${suite}, { timeoutMs: 120000,
+          onChunk: () => { if (first === null) first = performance.now() - t0; chunks++; } });
+        return { chunks, firstChunkMs: first, totalMs: performance.now() - t0,
+          lines: text.split(/\\r?\\n/).filter(Boolean).length, text }; })()`,
+    );
+    await attempt(
+      "factoryCancel",
+      `(async () => { const ac = new AbortController(); const t0 = performance.now(); let chunks = 0;
+        setTimeout(() => ac.abort(), 3000); let rejected = null;
+        try { await ${c}.runFactoryTest(${suite}, { timeoutMs: 120000, signal: ac.signal,
+          onChunk: () => chunks++ }); rejected = "resolved"; }
+        catch (e) { rejected = e.name; }
+        const rejectedMs = performance.now() - t0;
+        await ${c}.whenFactoryTestIdle?.();
+        return { rejected, rejectedMs, idleMs: performance.now() - t0, chunks }; })()`,
+    );
+  }
+  return checks;
 }
 
 async function runEngine(engine) {
@@ -207,7 +292,7 @@ async function runEngine(engine) {
       await until(
         async () => chosen !== null,
         Number(opts["chooser-s"]) * 1000,
-        `${opts.unit} in the chooser (listed ${JSON.stringify(listed)})`,
+        () => `${opts.unit} in the chooser (listed ${JSON.stringify(listed)})`,
       );
     }
   } finally {
@@ -224,6 +309,10 @@ async function runEngine(engine) {
   result.handshakeMs = await evaluate(
     `window.__captureClient?.handshakeMs ?? null`,
   );
+  result.connectTx = await evaluate(
+    `(window.__gattTx ?? []).map((w) => w.head[0])`,
+  );
+  if (!opts["no-checks"]) result.checks = await deviceChecks();
 
   // Stream.
   await click("btnStreamStart");
@@ -254,6 +343,7 @@ async function runEngine(engine) {
     ).catch((e) => ({ error: e.message }));
   }
 
+  result.tx = await evaluate(`(window.__gattTx ?? []).map((w) => w.head[0])`);
   await click("btnDisconnect").catch(() => {});
   await sleep(2500);
   const lines = (await logLines()).slice(logFrom);
@@ -279,6 +369,40 @@ for (const engine of opts.engines.split(",")) {
 }
 
 const f = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "-");
+const hex = (b) => b.toString(16).padStart(2, "0");
+function describeChecks(r) {
+  const out = [];
+  const setRwc = (r.tx ?? []).filter((b) => b === 0x8f).length;
+  out.push(
+    `GATT writes: ${r.connectTx?.length ?? 0} to connect (${(r.connectTx ?? []).map(hex).join(" ")}), ` +
+      `${r.tx?.length ?? 0} in all; SET_RWC (8f) ${setRwc}×`,
+  );
+  const c = r.checks;
+  if (c) {
+    const e = (x) => x?.error && `error: ${x.error}`;
+    out.push(
+      `clock: ${e(c.clock) || `device ${f(c.clock.offsetMs, 0)} ms from this PC (read in ${c.clock.rttMs} ms)`}`,
+    );
+    out.push(
+      `dump: ${e(c.dump) || `${c.dump.length} bytes, fnv1a ${c.dump.fnv1a}${c.dump.parsed ? "" : ", not parsed"}`}`,
+    );
+    out.push(
+      `inquiry: ${e(c.inquiry) || `${c.inquiry.samplingRateHz} Hz, buffer ${c.inquiry.bufferSize}, ids ${c.inquiry.channelIds.map(hex).join(" ")}`}`,
+    );
+    if (c.factory) {
+      out.push(
+        `factory: ${e(c.factory) || `${c.factory.chunks} pieces, the first at ${f(c.factory.firstChunkMs / 1000)} s, ${c.factory.lines} lines in ${f(c.factory.totalMs / 1000)} s`}`,
+      );
+    }
+    if (c.factoryCancel) {
+      const x = c.factoryCancel;
+      out.push(
+        `factory cancelled at 3 s: ${e(x) || `${x.rejected} at ${f(x.rejectedMs / 1000)} s after ${x.chunks} pieces, idle at ${f(x.idleMs / 1000)} s`}`,
+      );
+    }
+  }
+  return out.map((l) => `\n  ${l}`).join("");
+}
 for (const r of runs) {
   if (r.failed) {
     console.log(`${r.engine}: FAILED — ${r.failed}`);
@@ -298,6 +422,7 @@ for (const r of runs) {
       (r.dataRate
         ? `\n  data-rate test: ${r.dataRate.error ?? `${f(r.dataRate.kBps)} KiB/s over ${f(r.dataRate.durationMs / 1000)} s`}`
         : "") +
+      describeChecks(r) +
       (r.gaps?.length
         ? `\n  gaps: ${r.gaps.map((g) => `${g.member} ×${g.count}`).join(", ")}`
         : "") +
