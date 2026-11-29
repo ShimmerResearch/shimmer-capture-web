@@ -47,9 +47,12 @@ let loading = null;
 export function loadHostCore() {
   loading ??= (async () => {
     const t0 = performance.now();
-    const [api, wasm] = await Promise.all([
+    /* `web` is the binding's browser links: the Bluetooth module update runs
+       over its BleLink's update channel (client.js). */
+    const [api, wasm, web] = await Promise.all([
       import(new URL("index.js", VENDOR).href),
       import(new URL("wasm.js", VENDOR).href),
+      import(new URL("web.js", VENDOR).href),
     ]);
     const res = await fetch(new URL("shimmer_logandstream.wasm", VENDOR));
     if (!res.ok) {
@@ -69,6 +72,7 @@ export function loadHostCore() {
     return {
       lib,
       api,
+      web,
       source,
       loadMs: performance.now() - t0,
       wasmBytes: bytes.byteLength,

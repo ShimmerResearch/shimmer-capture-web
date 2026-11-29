@@ -7512,6 +7512,7 @@
         /* Read before the reset below, which tells the update panel the link
                  has gone. */
         const updateRestart = btUpdate.restartExpected;
+        const updateDropEarly = btUpdate.dropBeforeImageSent;
         resetAfterDisconnect();
         connect.setConnected(false);
         if (reconnect) {
@@ -7523,7 +7524,13 @@
           );
           return;
         }
-        if (updateRestart) {
+        if (updateRestart && updateDropEarly) {
+          /* On the host-core engine a stalled link's drop ends the session,
+                   and the update reconnects only its own channel (DEV-1602). */
+          log.log(
+            "the link dropped before the Bluetooth module had the whole image; the update reconnects by itself, or says why not",
+          );
+        } else if (updateRestart) {
           log.log("the sensor is restarting after its Bluetooth module update");
         } else if (autoReconnectBlocked) {
           // The link of a reconnect try that Cancel stopped.
@@ -8171,8 +8178,19 @@
             onVerified: () => transport.emitDisconnect(),
           });
           window.mockOtaDevice = otaDevice;
+          /* On the host-core engine the client's own update runs, the
+                   library's over its update channel on this scripted device,
+                   which stands in for the BluetoothDevice the mock link lacks
+                   (DEV-1602); on the web SDK, the SDK's update on it. */
+          const runModuleUpdate =
+            mockClient.engine === "host-core"
+              ? mockClient.updateBtModuleFirmware.bind(mockClient)
+              : (image, o) => sdk.runIf820OtaUpdate(otaDevice, image, o);
+          if (mockClient.engine === "host-core") {
+            mockClient.moduleUpdateDevice = otaDevice;
+          }
           mockClient.updateBtModuleFirmware = async (image, o = {}) => {
-            const result = await sdk.runIf820OtaUpdate(otaDevice, image, o);
+            const result = await runModuleUpdate(image, o);
             const m = await (await fetch(BT_MODULE_MANIFEST)).json();
             mockBtVersionAfterUpdate = mockCyw20820VersionLine(m.version);
             mockConnectsBeforeNewVersion =

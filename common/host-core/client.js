@@ -61,7 +61,7 @@ export const GAPS = Object.freeze({
     writeCalibDump:
       "the C ABI on main writes one sensor's calibration, not a dump",
     updateBtModuleFirmware:
-      "the IF820 update needs the module's GATT service through the link; this adapter's link does not reach it yet",
+      "the library on this page has no ShimmerSession.updateModule, or no Web Bluetooth update channel (its /web BleLink)",
     setRtcTime:
       "the library sets the device's clock to this host's now, not to a given time",
     "status bytes":
@@ -154,6 +154,125 @@ function chargingStatusName(byte) {
   }
 }
 
+/** How long a module update waits for the session's calls under way (a
+ * battery read the page's timer sent) to end, since the library refuses to
+ * start one beside them. */
+const MODULE_UPDATE_IDLE_WAIT_MS = 5000;
+
+/** The IF820 update's control-point commands, for the update's log. */
+const OTA_PREPARE_DOWNLOAD = 1;
+const OTA_VERIFY = 3;
+const OTA_COMMAND_NAMES = {
+  1: "PREPARE_DOWNLOAD",
+  2: "DOWNLOAD",
+  3: "VERIFY",
+  4: "FINISH",
+  5: "GET_STATUS",
+  6: "CLEAR_STATUS",
+  7: "ABORT",
+};
+
+function otaCommandText(bytes) {
+  const name = OTA_COMMAND_NAMES[bytes[0]] ?? `command ${bytes[0]}`;
+  if (bytes.length < 5) return name;
+  const param = new DataView(
+    bytes.buffer,
+    bytes.byteOffset,
+    bytes.byteLength,
+  ).getUint32(1, true);
+  return bytes[0] === OTA_VERIFY
+    ? `${name} (crc32 0x${param.toString(16).padStart(8, "0")})`
+    : `${name} (${param} bytes)`;
+}
+
+/** The web SDK's cancelled update, which the update panel reads by name. */
+function moduleUpdateCancelled() {
+  return new DOMException("Bluetooth module update cancelled", "AbortError");
+}
+
+/** A data write: the first of a pass (after PREPARE_DOWNLOAD) at a smaller
+ * size than the last pass's first is the library's retry at the next size,
+ * which the web SDK reports through `onRetry`. */
+function noteModuleDataWrite(run, length) {
+  if (!run.newPass) return;
+  run.newPass = false;
+  const from = run.passFirst;
+  run.passFirst = length;
+  const reconnecting = run.dropped;
+  run.dropped = false;
+  if (from === null || length >= from) return;
+  try {
+    run.opts.onRetry?.({
+      fromChunkSize: from,
+      toChunkSize: length,
+      reconnecting,
+      /* The library reconnects only the update's channel, so where the drop
+         took the serial link with it the session has ended, unlike the web
+         SDK's, which reconnects the whole client. */
+      sessionEnded: run.linkLost,
+    });
+  } catch {
+    /* the page's handler */
+  }
+}
+
+/**
+ * The library's update channel, with what goes through it told to the page
+ * as the web SDK tells it: each control-point command and status to `onLog`,
+ * and a retry at a smaller size to `onRetry` (noteModuleDataWrite). The
+ * library reports neither itself. Nothing is changed on the way through.
+ */
+function watchedUpdateChannel(channel, run) {
+  const log = (m) => {
+    try {
+      run.opts.onLog?.(m);
+    } catch {
+      /* the page's handler */
+    }
+  };
+  const opened = (service) => {
+    log(`update service open (${service})`);
+    return service;
+  };
+  return {
+    open(onStatus, onLost) {
+      return channel
+        .open(
+          (status) => {
+            log(`control point ← status ${status} (${run.statusText(status)})`);
+            onStatus(status);
+          },
+          () => {
+            log("the update's connection was lost");
+            onLost();
+          },
+        )
+        .then(opened);
+    },
+    write(toData, bytes) {
+      if (toData) {
+        noteModuleDataWrite(run, bytes.length);
+      } else {
+        if (bytes[0] === OTA_PREPARE_DOWNLOAD) run.newPass = true;
+        log(`control point → ${otaCommandText(bytes)}`);
+      }
+      return channel.write(toData, bytes);
+    },
+    drop() {
+      run.dropped = true;
+      log("dropping the link");
+      channel.drop();
+    },
+    reconnect() {
+      log("reconnecting to the device");
+      return channel.reconnect().then(opened);
+    },
+    close() {
+      return channel.close();
+    },
+  };
+}
+
 export class HostCoreShimmerClient {
   /**
    * @param {object} opts
@@ -215,6 +334,7 @@ export class HostCoreShimmerClient {
     const { ShimmerSession } = this._api;
     const link = new TransportLink(this.transport, {
       description: this._description,
+      moduleUpdate: () => this._moduleUpdateChannel(),
     });
     // A new link starts with no clock reading.
     this._timeline = createTimeline();
@@ -1093,14 +1213,203 @@ export class HostCoreShimmerClient {
 
   // --- The Bluetooth module update -------------------------------------------------------------
 
-  async updateBtModuleFirmware() {
-    throw gap("updateBtModuleFirmware", GAPS.library.updateBtModuleFirmware);
+  /**
+   * The BLE device the module update runs over: this link's
+   * `BluetoothDevice`; on a link that is not Web Bluetooth, a stand-in with
+   * the same GATT shape where the page sets one (its mock's scripted OTA
+   * service); else null, and there is no update.
+   */
+  get moduleUpdateDevice() {
+    return this._moduleUpdateStandIn ?? this.device ?? null;
   }
 
-  async whenBtModuleUpdateIdle() {}
+  set moduleUpdateDevice(device) {
+    this._moduleUpdateStandIn = device ?? null;
+  }
 
+  /**
+   * The web SDK's `updateBtModuleFirmware`, on the library's
+   * `ShimmerSession.updateModule` (bindings/HOST.md in shimmer-host-core).
+   * The library decides every write and wait. The channel it runs over is
+   * its own too, its `BleLink`'s over Web Bluetooth, on the BluetoothDevice
+   * this link's transport already holds, so the GATT rules are the library's:
+   * one update at a time per device, and nothing from a dropped connection
+   * reaching a later one.
+   *
+   * Given to the page as the web SDK gives it:
+   *  - progress as `{object, totalBytes, currentBytes}`;
+   *  - the library's status texts, as sentences;
+   *  - each control-point command and status to `onLog`, and a retry at a
+   *    smaller write size to `onRetry`;
+   *  - a cancel through `opts.signal` as an AbortError: before VERIFY the
+   *    module keeps its firmware, after it the update runs to its end;
+   *  - an update that did not complete as the web SDK's If820OtaError, with
+   *    the module's status and whether it is worth another try;
+   *  - one that did as `{bytes, crc32, chunkSize, serviceUuid, durationMs}`.
+   *    The module then restarts, which drops the link, and the session ends
+   *    with it.
+   *
+   * Where the engines differ: after dropping a link that stalled on large
+   * writes, the web SDK reconnects this whole client and its session goes
+   * on. The library reconnects only the update's channel, and the session
+   * ends with the drop (HOST.md: the session ends after it). `onRetry` says
+   * so (`sessionEnded`), and the page lets the session go as it does at the
+   * module's restart.
+   */
+  async updateBtModuleFirmware(image, opts = {}) {
+    const s = this.session;
+    if (!s) throw new Error("Not connected");
+    if (
+      typeof s.updateModule !== "function" ||
+      typeof this._core.web?.BleLink !== "function"
+    ) {
+      throw gap("updateBtModuleFirmware", GAPS.library.updateBtModuleFirmware);
+    }
+    const device = this.moduleUpdateDevice;
+    if (!device?.gatt) {
+      throw new Error(
+        "The Bluetooth module can only be updated over a BLE (Web Bluetooth) connection.",
+      );
+    }
+    if (this._moduleUpdate) {
+      throw new Error(
+        "A Bluetooth module update is already running on this device",
+      );
+    }
+    if (opts.signal?.aborted) throw moduleUpdateCancelled();
+    const sdkStatusText = this._sdk.if820OtaStatusText;
+    const run = {
+      device,
+      opts,
+      statusText: (st) =>
+        typeof sdkStatusText === "function"
+          ? sdkStatusText(st)
+          : `status ${st}`,
+      /* For onRetry: each pass's first write size, whether the update has
+         dropped the link since the last, and whether the serial link went. */
+      passFirst: null,
+      newPass: false,
+      dropped: false,
+      linkLost: false,
+    };
+    this._moduleUpdate = run;
+    this._moduleUpdateLastDevice = device;
+    let offDrop = null;
+    try {
+      offDrop = this.transport?.onDisconnect?.(() => {
+        run.linkLost = true;
+      });
+    } catch {
+      /* a transport that cannot say: the session's end still does */
+    }
+    let r;
+    try {
+      await this._whenSessionCallsEnd(MODULE_UPDATE_IDLE_WAIT_MS);
+      if (opts.signal?.aborted) throw moduleUpdateCancelled();
+      r = await s.updateModule(image, {
+        signal: opts.signal,
+        onProgress: (sent, total) =>
+          opts.onProgress?.({
+            object: "firmware",
+            totalBytes: total,
+            currentBytes: sent,
+          }),
+        onStatus: (text) =>
+          opts.onStatus?.(text ? text[0].toUpperCase() + text.slice(1) : text),
+      });
+    } finally {
+      this._moduleUpdate = null;
+      try {
+        offDrop?.();
+      } catch {
+        /* nothing to undo */
+      }
+    }
+    if (r.complete) {
+      const G = this._api.IF820_UPDATE_GATT;
+      return {
+        bytes: r.bytes,
+        crc32: r.crc32 >>> 0,
+        chunkSize: r.chunk,
+        serviceUuid: r.service === "secure" ? G.secureService : G.service,
+        durationMs: r.durationMs,
+      };
+    }
+    /* The update dropped the link (one that stalled), the session ended
+       with it, and the connection the update reconnected for its channel is
+       held by nothing now. A sensor held connected does not advertise, so
+       the page could not find it again: let it go. */
+    if (run.linkLost && device.gatt.connected) {
+      opts.onLog?.("disconnecting the connection the update reconnected");
+      try {
+        device.gatt.disconnect();
+      } catch {
+        /* already going */
+      }
+    }
+    if (r.cancelled) throw moduleUpdateCancelled();
+    const Err = this._sdk.If820OtaError;
+    if (typeof Err === "function") {
+      throw new Err(r.message, { status: r.status, transient: r.transient });
+    }
+    throw Object.assign(new Error(r.message), {
+      name: "If820OtaError",
+      status: r.status,
+      transient: r.transient,
+    });
+  }
+
+  /**
+   * Resolves once no module update holds the device: none running, and no
+   * link work it gave up on still settling (the library's lease, per
+   * device). The device the last update ran on as well as this link's, as
+   * the web SDK's does.
+   */
+  whenBtModuleUpdateIdle() {
+    const idle = this._core.web?.whenModuleUpdateIdle;
+    if (typeof idle !== "function") return Promise.resolve();
+    const devices = new Set(
+      [this._moduleUpdateLastDevice, this.moduleUpdateDevice].filter(
+        (d) => d?.gatt,
+      ),
+    );
+    return Promise.all([...devices].map((d) => idle(d))).then(() => {});
+  }
+
+  /** The services the Web Bluetooth chooser must grant: the Shimmer3R's
+   * serial service, and the module update's two, which are not advertised. */
   requestedOptionalServices() {
-    return [];
+    const { SHIMMER3R_GATT, IF820_UPDATE_GATT } = this._api;
+    return [
+      SHIMMER3R_GATT.service,
+      IF820_UPDATE_GATT.service,
+      IF820_UPDATE_GATT.secureService,
+    ];
+  }
+
+  /** The update channel for `TransportLink.moduleUpdate()`: the library's
+   * own on the device's GATT (its BleLink's), watched for the update that
+   * asks for it. */
+  _moduleUpdateChannel() {
+    const device = this.moduleUpdateDevice;
+    const BleLink = this._core.web?.BleLink;
+    if (!device?.gatt || typeof BleLink !== "function") return null;
+    const channel = new BleLink(device).moduleUpdate();
+    const run = this._moduleUpdate;
+    return run ? watchedUpdateChannel(channel, run) : channel;
+  }
+
+  /* The library refuses an update while any call is under way; the web SDK
+     queues it behind them instead. So wait, a while, for the session's calls
+     to end. Its waiters are private in TypeScript, a plain Set in the built
+     JavaScript (GAPS.session's kind). */
+  async _whenSessionCallsEnd(ms) {
+    const waiters = this.session?.waiters;
+    if (!(waiters instanceof Set)) return;
+    const until = performance.now() + ms;
+    while (waiters.size > 0 && performance.now() < until) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
   }
 
   // --- Internals -------------------------------------------------------------------------------
