@@ -239,9 +239,11 @@ export class HostCoreShimmerClient {
     this._handshakeMs = performance.now() - t0;
     this._configFresh = true;
     this._batteryFresh = true;
+    this._staleLnAccelWarned = false;
     this._status(
       `host-core handshake ${this._handshakeMs.toFixed(0)} ms: ${this.session.identity}`,
     );
+    this._warnIfStaleLnAccel();
   }
 
   async disconnect() {
@@ -599,8 +601,13 @@ export class HostCoreShimmerClient {
       const calibrations = s.calibrations;
       const inertial = {};
       for (const [group, sensor, rangeKey] of IMU_GROUPS) {
-        if (!has.has(rangeKey) || !cfg.sensors.includes(sensor)) continue;
-        const range = cfg.get(rangeKey);
+        if (!cfg.sensors.includes(sensor)) continue;
+        /* A sensor with one range has no range setting (the Shimmer3's
+           analog accel): its one calibration range is the one in use. */
+        const ranged = has.has(rangeKey);
+        const only = calibrations.filter((x) => x.sensor === sensor);
+        if (!ranged && only.length !== 1) continue;
+        const range = ranged ? cfg.get(rangeKey) : only[0].range;
         const c = calibrations.find(
           (x) => x.sensor === sensor && x.range === range,
         );
@@ -609,7 +616,13 @@ export class HostCoreShimmerClient {
           range,
           source,
           usingDefaultCalibration: source === "default" || !c?.own,
-          staleDefault: false,
+          /* A Shimmer3's low-noise accel on the pre-2025 KXTC9-2050 default
+             (2253/92), which reads about 17 % high (DEV-1528): the web SDK's
+             own test, on the values the library has in force. */
+          staleDefault:
+            group === "lnAccel" &&
+            this.generation === "shimmer3" &&
+            !!this._sdk.isStaleKxtc9DefaultCalibration?.(c?.inForce),
         };
       }
       return {
@@ -668,6 +681,7 @@ export class HostCoreShimmerClient {
     this._framesFor = null;
     if (r.values?.[0] === 0)
       throw new Error(r.message || "the configuration write was not complete");
+    this._warnIfStaleLnAccel();
   }
 
   /** `length` bytes of the configuration memory from `address`, read from the
@@ -693,6 +707,7 @@ export class HostCoreShimmerClient {
     this._framesFor = null;
     if (!r.complete)
       throw new Error(r.message || "the configuration write was not complete");
+    this._warnIfStaleLnAccel();
   }
 
   // --- ExG ------------------------------------------------------------------------------------
@@ -899,6 +914,30 @@ export class HostCoreShimmerClient {
         r.message || "the calibration dump write was not complete",
       );
     }
+    this._warnIfStaleLnAccel();
+  }
+
+  /**
+   * Says so, once per link, when a Shimmer3's low-noise accel calibration in
+   * force is the pre-2025 KXTC9-2050 default (DEV-1528), in the web SDK's
+   * words. It stays in force: replacing it would change the customer's
+   * calibrated output after nothing more than an update. Checked after the
+   * handshake and after each write that can change the calibrations.
+   */
+  _warnIfStaleLnAccel() {
+    if (this._staleLnAccelWarned) return;
+    let stale = false;
+    try {
+      stale = this.calibrationInfo?.inertial?.lnAccel?.staleDefault === true;
+    } catch {
+      return;
+    }
+    if (!stale) return;
+    this._staleLnAccelWarned = true;
+    this._status(
+      this._sdk.STALE_LN_ACCEL_DEFAULT_WARNING ??
+        "This sensor's low-noise accelerometer still has the pre-2025 default calibration (offset 2253, sensitivity 92), which reads about 17 % high on a Shimmer3. Raw data is unaffected. Recalibrate the low-noise accelerometer in Consensys to correct it.",
+    );
   }
 
   /**
