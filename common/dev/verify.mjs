@@ -4104,9 +4104,11 @@ check(
 // The ExG preset path. Nothing here touched ExG until the 0.1.24 re-vendor
 // turned a working apply into a refusal -- the new helpers READ the banks
 // before writing where the old ones wrote blind, and the mock only served the
-// write. The bytes are asserted, not just the call: three of them were wrong
-// in the shipped bundle, and a preset that reaches the wire with the wrong
-// PGA gain looks exactly like one that is right.
+// write. The bytes are asserted, not just the call: a preset that reaches the
+// wire with the wrong PGA gain looks exactly like one that is right. The bytes
+// expected are the ones the Java driver writes (DEV-1607). This block used to
+// say three of them were wrong in the shipped bundle; they were the driver's
+// values, judged against the commented-out arrays in SensorEXG.java.
 // ===========================================================================
 // Device time is a PLAIN UNIX EPOCH: the page writes Date.now() and renders
 // what comes back with the host's own formatter, so the timezone is applied
@@ -4466,16 +4468,24 @@ check(
   exg.readBack === true,
   exg.readBack ? "GET_EXG_REGS sent first" : "no GET_EXG_REGS -- blind write",
 );
-/* CH1SET/CH2SET are regs[3] and regs[4]. Bits 6:4 are the PGA gain: the
-   bundle shipped 0x15 (gain 1) where the driver has 0x05 (gain 6), a
-   six-fold amplitude error on the one signal used to judge an ExG board. */
+/* CH1SET/CH2SET are regs[3] and regs[4]. Bits 6:4 are the PGA gain, and
+   the Java driver writes 0x15 for the test signal: gain 1, test-signal input,
+   on all four channels. Enabling the sensor runs ShimmerObject.setEXGTestSignal,
+   which calls setExGGainSetting(GAIN_1). Consensys and shimmer-host-core write
+   0x15 too.
+
+   This check used to expect 0x05 (gain 6) and call that "the driver's PGA
+   gain". It came from the commented-out byte array above
+   SensorEXG.setEXGTestSignal, which is not what the driver writes, and the SDK
+   carried the same mistake until 0.5.28 (DEV-1607). The 0x15 it called "the
+   old bundle's" was the right value. */
 const gains = exg.banks.map((w) => {
   const b = w.regs.split(" ");
   return [b[3], b[4]];
 });
 check(
-  "with the driver's PGA gain, not the 0x15 the old bundle wrote",
-  gains.length === 2 && gains.every(([a, b]) => a === "05" && b === "05"),
+  "with the Java driver's PGA gain for the test signal: 0x15, gain 1",
+  gains.length === 2 && gains.every(([a, b]) => a === "15" && b === "15"),
   JSON.stringify(gains),
 );
 
