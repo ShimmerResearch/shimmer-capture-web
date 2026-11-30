@@ -7294,9 +7294,13 @@
         if (id?.mac) deviceMac = id.mac;
         // The raw answer, deliberately NOT defaulted — see the declaration.
         identifiedHardwareVersion = id?.hardwareVersion ?? null;
-        /* Through the same read the auto-refresh uses (DEV-1512), so the
-                 row carries its read time from the first reading. */
-        await readBatteryIntoPanel();
+        /* The battery and the real-world clock, as the Bluetooth connect reads
+                 them: refreshDeviceState reads the battery through the same read
+                 the auto-refresh uses (DEV-1512), so the row carries its read time
+                 from the first reading, and skips the status read the dock has no
+                 command for. Reading the battery alone left the clock row at "–"
+                 until Read device clock was pressed, though the dock answers it. */
+        await refreshDeviceState();
         assertLinked(c);
         const version = id?.firmwareVersion;
 
