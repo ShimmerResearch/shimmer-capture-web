@@ -506,14 +506,6 @@ export class HostCoreShimmerClient {
     };
   }
 
-  get calibrationInfo() {
-    return null;
-  }
-
-  get timelineState() {
-    return { anchor: "least arrival delay (host-core adapter)" };
-  }
-
   // --- The stream ------------------------------------------------------------------------------
 
   async inquiry() {
