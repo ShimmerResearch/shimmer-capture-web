@@ -83,7 +83,7 @@ globalThis.setInterval = (fn, ms, ...rest) => {
 };
 
 /**
- * The reads the page makes on a radio link, in its order (afterConnectRadio),
+ * The reads the page makes on a radio link, in its order (afterConnectSequence),
  * with the link CRC it applies after the version reads. The two engines start
  * from different CRC modes: the web SDK's from none, shimmer-host-core's
  * handshake turns a 1-byte CRC on as the Java driver does. So the mode is set

@@ -6840,8 +6840,7 @@
         setIdentity({ idLink: session.label });
 
         try {
-          if (mode === "usb") await afterConnectWired();
-          else await afterConnectRadio();
+          await afterConnectSequence();
         } catch (err) {
           if (!(err instanceof ConnectSequenceStopped)) throw err;
           log.log(
@@ -6892,7 +6891,6 @@
         return result;
       }
 
-      /** The Bluetooth path: BLE, Classic Bluetooth, or the mock. */
       /**
        * Apply the chosen link CRC, first thing after connecting.
        *
@@ -6995,33 +6993,101 @@
         }
       }
 
-      async function afterConnectRadio() {
-        /* Every step below goes through `connectRead` on this link, or checks
-                 it after an await of its own, so the sequence stops where the
-                 link went instead of reading on into it (DEV-1524). */
-        const c = client;
-        setLinkCrcEditable(false);
+      /**
+       * Who the sensor is, in one shape on every link: its firmware and
+       * hardware versions, its MAC and its SR board.
+       *
+       * A Bluetooth client asks them one at a time. The link CRC goes on
+       * straight after the two version reads, per
+       * SHIMMER3_BT_COMMUNICATION_PROTOCOL.md section 8.2 constraint 3: the
+       * version exchange must not be subject to a CRC the firmware has not
+       * been confirmed to support, and a CRC turns on the length-aware framer
+       * whose STATUS_RESPONSE span is 1 byte on a Shimmer3 against 2 on a
+       * Shimmer3R - which only the hardware version settles. Applying it
+       * first, as this used to, framed a Shimmer3's status a byte too wide for
+       * the whole session.
+       *
+       * A dock client (the USB-C port) has them in one call, `identify()`,
+       * which reads the version, the MAC and the ID page; the dock protocol
+       * has no CRC.
+       *
+       * The SR board is the daughter-card ID page: three bytes at offset 0 of
+       * the ID page, as the Java driver reads it
+       * (`ShimmerBluetooth.readExpansionBoardID`). It names the sensor on the
+       * panel, and its revision is what separates a new-IMU Shimmer3 from an
+       * old-IMU one and so which option tables the configuration form offers.
+       * It used to be read as `readDaughterCardMem(0, 16)`, which is a
+       * different EEPROM page: the firmware maps host offset 0 of the
+       * card-MEMORY read past the first page, to absolute byte 16
+       * (`Comms/shimmer_bt_uart.c`, the GET_DAUGHTER_CARD_MEM handler's
+       * `eepromRead(dcMemOffset + 16U, ...)`). Best-effort over Bluetooth: an
+       * older firmware may not answer, and a Shimmer3R does not need it for
+       * the layout (hardware id 10 decides).
+       */
+      async function readIdentity(c) {
+        if (typeof client.readFwVersion !== "function") {
+          showLinkCrcNotApplicable();
+          const id = await connectRead(c, "identify the docked sensor", () =>
+            client.identify(),
+          );
+          const v = id?.firmwareVersion;
+          return {
+            fw: v
+              ? {
+                  fwId: v.firmwareIdentifier,
+                  major: v.firmwareVersionMajor,
+                  minor: v.firmwareVersionMinor,
+                  patch: v.firmwareVersionInternal,
+                }
+              : null,
+            hw:
+              id?.hardwareVersion == null
+                ? null
+                : { hardwareVersion: id.hardwareVersion },
+            mac: id?.mac || null,
+            srBoard: id?.expansionBoard ?? null,
+          };
+        }
         const fw = await connectRead(c, "read the firmware version", () =>
           client.readFwVersion(),
         );
         const hw = await connectRead(c, "read the hardware version", () =>
           client.readDeviceVersion(),
         );
-        /* The CRC goes AFTER both version reads, per
-                 SHIMMER3_BT_COMMUNICATION_PROTOCOL.md section 8.2 constraint 3: the
-                 version exchange must not be subject to a CRC the firmware has not
-                 been confirmed to support, and a CRC turns on the length-aware
-                 framer whose STATUS_RESPONSE span is 1 byte on a Shimmer3 against 2
-                 on a Shimmer3R - which only the hardware version settles. Applying
-                 it first, as this used to, framed a Shimmer3's status a byte too
-                 wide for the whole session. */
         await applyLinkCrc();
         const mac = await connectRead(c, "read the MAC address", () =>
           client.getMacAddress(),
         );
-        if (mac) deviceMac = mac;
+        const srBoard = await connectRead(c, "read the board's SR id", () =>
+          typeof client.readSrBoard === "function"
+            ? client.readSrBoard()
+            : Promise.resolve(null),
+        );
+        return { fw, hw, mac, srBoard };
+      }
+
+      /**
+       * The connect sequence, the same on every link: BLE, Classic Bluetooth,
+       * the USB-C port and the mock. Each link asks what it can, in the same
+       * order; a step is skipped only where the link's protocol has no command
+       * for it, which the capabilities say (`caps`, `describeShimmer3Caps`),
+       * or where the client has no call for it. Over the dock that is the
+       * link CRC, the channel inquiry, the status, the event-channel and audio
+       * questions, the calibration dump and the pressure calibration.
+       *
+       * Every step goes through `connectRead` on this link, or checks it after
+       * an await of its own, so the sequence stops where the link went instead
+       * of reading on into it (DEV-1524).
+       */
+      async function afterConnectSequence() {
+        const c = client;
+        setLinkCrcEditable(false);
+        const id = await readIdentity(c);
+        const { fw, hw, srBoard: board } = id;
+        if (id.mac) deviceMac = id.mac;
         /* The raw answer, deliberately NOT defaulted — see the declaration.
-                 `hw` is undefined when the read was refused or timed out. */
+                 `hw` is null or undefined when the read was refused or timed
+                 out. */
         identifiedHardwareVersion = hw?.hardwareVersion ?? null;
         if (identifiedHardwareVersion === null) {
           log.warn(
@@ -7062,29 +7128,7 @@
               : `SD file transfer unavailable: ${sdFirmwareNote}`,
           );
         }
-
-        /* The board's own SR identity, from the daughter-card ID page.
-                 Two jobs: it names the sensor on the panel, and its revision is
-                 what separates a new-IMU Shimmer3 from an old-IMU one and so which
-                 option tables the configuration form offers.
-
-                 This used to read `readDaughterCardMem(0, 16)`, which is a
-                 different EEPROM page: the firmware maps host offset 0 of the
-                 card-MEMORY read past the first page, to absolute byte 16
-                 (`Comms/shimmer_bt_uart.c`, the GET_DAUGHTER_CARD_MEM handler's
-                 `eepromRead(dcMemOffset + 16U, ...)`), while the ID page is
-                 absolute 0..15. So the three bytes it parsed as an SR code were
-                 whatever sits after it, and the generation was being inferred from
-                 them. The Java driver asks the way this does now — three bytes at
-                 offset 0 of the ID page (`ShimmerBluetooth.readExpansionBoardID`).
-
-                 Best-effort: an older firmware may not answer, and a Shimmer3R
-                 does not need it for the layout (hardware id 10 decides). */
-        srBoard = await connectRead(c, "read the board's SR id", () =>
-          typeof client.readSrBoard === "function"
-            ? client.readSrBoard()
-            : Promise.resolve(null),
-        );
+        srBoard = board ?? null;
 
         /* What the Bluetooth module says about itself. Worth a round trip
                  because it is the one part of a sensor a host cannot otherwise
@@ -7100,8 +7144,10 @@
         );
 
         setIdentity({
-          idName: deviceNameLabel(),
-          idMac: mac ?? "(unavailable)",
+          idName: deviceNameLabel(
+            mode === "usb" ? "(over USB / dock serial)" : undefined,
+          ),
+          idMac: id.mac ?? "(unavailable)",
           idHw: hardwareLabel(hw?.hardwareVersion, srBoard),
           idFw: firmwareLabel(fw),
           idBtModule: btModule?.label ?? "(not read)",
@@ -7117,11 +7163,18 @@
           internal: fw?.patch,
         });
 
-        const info = await connectRead(c, "inquire the channel list", () =>
-          client.inquiry(),
-        );
-        if (info) noteInquiry(info);
+        /* The channel list, which tells the page the shape of a stream frame.
+                 The dock has no inquiry, and no stream for it to describe. */
+        if (typeof client.inquiry === "function") {
+          const info = await connectRead(c, "inquire the channel list", () =>
+            client.inquiry(),
+          );
+          if (info) noteInquiry(info);
+        }
 
+        /* The battery, the status where the link carries one, and the
+                 real-world clock: on every link, so the clock row is filled
+                 whichever link connected. */
         await refreshDeviceState();
         assertLinked(c);
 
@@ -7132,7 +7185,9 @@
         /* The event channel and configuration byte 232 (DEV-971). Asked of
                  the sensor, because no version says it: a SET_FEATURE opt-out that
                  only firmware with the event channel ACKs, and which changes
-                 nothing. It brings byte 232 into the form, through the context. */
+                 nothing. It brings byte 232 into the form, through the context.
+                 The dock protocol has no SET_FEATURE, so over USB there is no
+                 asking, and the form leaves byte 232 out. */
         eventChannel = false;
         if (caps.eventChannel) {
           eventChannel =
@@ -7147,14 +7202,17 @@
               : "event channel: not in this firmware",
           );
         }
-        evtPanel.setSupport(eventChannel ? "yes" : "no");
+        evtPanel.setSupport(
+          mode === "usb" ? "usb" : eventChannel ? "yes" : "no",
+        );
 
         /* Audio recording and configuration byte 233 (DEV-99). Asked of the
                  sensor too: the SDK sends nothing to firmware older than the builds
                  that have it, and asks the rest with GET_AUDIO_STATUS, which older
                  firmware drops unanswered - a second's wait, once per connection.
                  Whether it has the sound-level channel (DEV-1413) no command says:
-                 the first write that asks for it, read back, does. */
+                 the first write that asks for it, read back, does. The dock
+                 protocol has no GET_AUDIO_STATUS. */
         audio = false;
         soundLevelAsked = null;
         soundLevelSupport = null;
@@ -7171,7 +7229,7 @@
               : "audio: not in this firmware",
           );
         }
-        audioPanel.setSupport(audio ? "yes" : "no");
+        audioPanel.setSupport(mode === "usb" ? "usb" : audio ? "yes" : "no");
         /* The status was read before the answer came, and its audio flags
                  are shown only once the sensor has said it records audio. */
         paintStatus();
@@ -7234,11 +7292,13 @@
                  page needs to render at all.
 
                  `reuseInfoMem` because the image arrived a few lines ago: on a link
-                 with no dump commands the panel falls back to showing the InfoMem
-                 blocks, and without this it would re-read all 384 bytes to get the
-                 ones it has already been handed. Tolerated rather than awaited for
-                 success: an older firmware NACKs GET_CALIB_DUMP, and a tab that
-                 could not be filled is not a connection that failed. */
+                 with no dump commands (the dock's are compiled out of the
+                 firmware, which keeps the full calibration on the SD card) the
+                 panel falls back to showing the InfoMem blocks, and without this
+                 it would re-read all 384 bytes to get the ones it has already
+                 been handed. Tolerated rather than awaited for success: an older
+                 firmware NACKs GET_CALIB_DUMP, and a tab that could not be filled
+                 is not a connection that failed. */
         if (caps.calibration || caps.infomem) {
           await cal.read({ reuseInfoMem: true }).catch(() => null);
           assertLinked(c);
@@ -7251,7 +7311,7 @@
                  the firmware relays the chips' raw registers, so kPa and °C are
                  entirely the host's job. Tolerated rather than required — firmware
                  older than the command refuses it, and the SDK says so through its
-                 status messages. */
+                 status messages. The dock protocol has no such command. */
         if (caps.pressureCalibration) {
           const pressure = await connectRead(
             c,
@@ -7267,125 +7327,6 @@
               }`,
             );
           }
-        }
-      }
-
-      /**
-       * The USB-C path.
-       *
-       * The Shimmer3R's USB-C port speaks the DOCK protocol, not the Bluetooth
-       * one — the firmware routes CDC bytes to the dock parser — so this is a
-       * different client with a different command set, and there is no sample
-       * stream on it at all.
-       */
-      async function afterConnectWired() {
-        /* The dock speaks its own protocol with no SET_CRC_COMMAND, so the
-                 setting does not apply on this link at all — disabled for the same
-                 reason as on a radio link, not because it was applied. The pill has
-                 to say so too, or it keeps advertising the pre-connect selection as
-                 though it were about to be applied. */
-        setLinkCrcEditable(false);
-        showLinkCrcNotApplicable();
-        // Stops where the link went, as the radio path does (DEV-1524).
-        const c = client;
-        const id = await connectRead(c, "identify the docked sensor", () =>
-          client.identify(),
-        );
-        if (id?.mac) deviceMac = id.mac;
-        // The raw answer, deliberately NOT defaulted — see the declaration.
-        identifiedHardwareVersion = id?.hardwareVersion ?? null;
-        /* The battery and the real-world clock, as the Bluetooth connect reads
-                 them: refreshDeviceState reads the battery through the same read
-                 the auto-refresh uses (DEV-1512), so the row carries its read time
-                 from the first reading, and skips the status read the dock has no
-                 command for. Reading the battery alone left the clock row at "–"
-                 until Read device clock was pressed, though the dock answers it. */
-        await refreshDeviceState();
-        assertLinked(c);
-        const version = id?.firmwareVersion;
-
-        /* `identify()` already read the ID page over this link, so there is
-                 nothing more to ask for. */
-        srBoard = id?.expansionBoard ?? null;
-        const btModule = await connectRead(
-          c,
-          "read the Bluetooth module version",
-          () =>
-            typeof client.readBtModuleVersion === "function"
-              ? client.readBtModuleVersion()
-              : Promise.resolve(null),
-        );
-
-        setIdentity({
-          idName: deviceNameLabel("(over USB / dock serial)"),
-          idMac: id?.mac ?? "(unavailable)",
-          idHw: hardwareLabel(id?.hardwareVersion, srBoard),
-          idFw: firmwareLabel(
-            version
-              ? {
-                  fwId: version.firmwareIdentifier,
-                  major: version.firmwareVersionMajor,
-                  minor: version.firmwareVersionMinor,
-                  patch: version.firmwareVersionInternal,
-                }
-              : null,
-          ),
-          idBtModule: btModule?.label ?? "(not read)",
-        });
-        /* Offers the module update when this module is older than the image
-                 the site carries, on a Shimmer3R whose firmware supports it;
-                 after an update's own reconnect, confirms it. */
-        void btUpdate.check(btModule, {
-          hardwareVersion: id?.hardwareVersion,
-          firmwareId: version?.firmwareIdentifier,
-          major: version?.firmwareVersionMajor,
-          minor: version?.firmwareVersionMinor,
-          internal: version?.firmwareVersionInternal,
-        });
-        $("hostClock").textContent = formatClock(Date.now());
-
-        /* The dock protocol has no SET_FEATURE, so there is no asking whether
-                 the firmware has byte 232: the form leaves it out over USB. */
-        eventChannel = false;
-        evtPanel.setSupport("usb");
-        audio = false;
-        audioPanel.setSupport("usb");
-        const ctx = {
-          hardwareVersion: id?.hardwareVersion ?? 10,
-          firmwareId: version?.firmwareIdentifier ?? 3,
-          firmwareVersion: {
-            major: version?.firmwareVersionMajor ?? 0,
-            minor: version?.firmwareVersionMinor ?? 0,
-            internal: version?.firmwareVersionInternal ?? 0,
-          },
-        };
-        generation = sdk.inferShimmer3Generation(
-          ctx,
-          srBoard
-            ? { boardId: srBoard.boardId, boardRev: srBoard.boardRev }
-            : undefined,
-        );
-        buildForm(ctx);
-
-        const bytes = await connectRead(c, "read the configuration image", () =>
-          client.readInfoMemBytes(),
-        );
-        if (bytes) adoptDeviceImage(bytes);
-        else {
-          banner(
-            "configBanner",
-            "err",
-            "The configuration image could not be read over the dock link. Press “Read from device” to try again.",
-          );
-        }
-
-        /* The calibration too, as on the radio path. There are no dump
-                 commands over the dock, so this is the InfoMem fallback showing the
-                 blocks out of the image just read — `reuseInfoMem` is what stops it
-                 reading all 384 bytes a second time to see them. */
-        if (caps.infomem) {
-          await cal.read({ reuseInfoMem: true }).catch(() => null);
-          assertLinked(c);
         }
       }
 

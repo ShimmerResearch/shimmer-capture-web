@@ -8,10 +8,12 @@
  * reads its configuration while connecting (`DockSession.start`), so the
  * first identity and configuration reads after it are answered from that.
  *
- * Reads the library's session has no promise for (the expansion board memory,
- * the ID page, the configuration read again) go through its own request step,
- * which is private in TypeScript and a plain method in the built JavaScript;
- * each use is counted as a gap (`GAPS.session`).
+ * The library's dock session answers through the same calls as its Bluetooth
+ * session: the configuration read again, the expansion board memory, the SR
+ * number, the clock set and the factory test with its report and cancel. With
+ * an older library that lacks them, the reads and writes go through its own
+ * request step instead, which is private in TypeScript and a plain method in
+ * the built JavaScript, and each use is counted as a gap (`GAPS.session`).
  */
 
 import { TransportLink } from "./transport-link.js";
@@ -157,13 +159,13 @@ export class HostCoreDockClient {
    * write is refused or does not read back as written.
    */
   async writeExpansionBoard(board) {
-    const r = await this._request("the SR number write", () =>
-      this.session.protocol.writeExpansionBoard(
-        board.boardId,
-        board.boardRev,
-        board.specialRev ?? 0,
-      ),
-    );
+    const args = [board.boardId, board.boardRev, board.specialRev ?? 0];
+    const r =
+      typeof this.session?.writeExpansionBoard === "function"
+        ? await this.session.writeExpansionBoard(...args)
+        : await this._request("the SR number write", () =>
+            this.session.protocol.writeExpansionBoard(...args),
+          );
     if (!r.complete) throw new Error(r.message);
     const readBack = this._board(this._identity());
     if (this.identity)
@@ -255,6 +257,13 @@ export class HostCoreDockClient {
    * write (which the library reads back), is answered from that read. */
   async readInfoMemBytes() {
     if (!this._configFresh) {
+      if (typeof this.session?.readConfigurationMemory === "function") {
+        const length = this.session.configuration.length;
+        this._configFresh = false;
+        return Uint8Array.from(
+          await this.session.readConfigurationMemory(0, length),
+        );
+      }
       const r = await this._request("the configuration read", () =>
         this.session.protocol.readConfiguration(),
       );
@@ -299,6 +308,11 @@ export class HostCoreDockClient {
         "Daughter-card mem read must be 1..128 bytes within 0..2031.",
       );
     }
+    if (typeof this.session?.readExpansionBoardMemory === "function") {
+      return Uint8Array.from(
+        await this.session.readExpansionBoardMemory(address, size),
+      );
+    }
     this._memory = null;
     const r = await this._request("the expansion board memory read", () =>
       this.session.protocol.readExpansionBoardMemory(address, size),
@@ -324,12 +338,13 @@ export class HostCoreDockClient {
         "Daughter-card mem write must be 1..128 bytes within 0..2031.",
       );
     }
-    const r = await this._request("the expansion board memory write", () =>
-      this.session.protocol.writeExpansionBoardMemory(
-        address,
-        Uint8Array.from(data),
-      ),
-    );
+    const bytes = Uint8Array.from(data);
+    const r =
+      typeof this.session?.writeExpansionBoardMemory === "function"
+        ? await this.session.writeExpansionBoardMemory(address, bytes)
+        : await this._request("the expansion board memory write", () =>
+            this.session.protocol.writeExpansionBoardMemory(address, bytes),
+          );
     if (!r.complete) throw new Error(r.message);
     this._status(
       `Daughter-card mem write ACKed (${data.length}B @ ${address})`,
@@ -344,25 +359,36 @@ export class HostCoreDockClient {
 
   /**
    * The firmware's factory test, as the web SDK's runFactoryTest: resolves
-   * with the report. The library's dock session gives the report in one piece
-   * when the test ends, so `opts.onChunk` gets it once, and `opts.signal`
-   * cannot stop the wait.
+   * with the report. The dock gives the report in one piece when the test
+   * ends, so `opts.onChunk` gets it once. `opts.signal` stops the wait, as
+   * over Bluetooth: the sensor finishes its report, and calls made meanwhile
+   * wait for it (`whenFactoryTestIdle`). An older library, whose dock session
+   * takes no options, cannot stop the wait.
    */
   async runFactoryTest(type, opts = {}) {
     const problem = factoryTestSuiteProblem(this._identity(), type);
     if (problem) throw new Error(`the factory test was not run: ${problem}`);
-    if (opts.signal) {
+    const s = this.session;
+    const takesOptions = typeof s.whenFactoryTestIdle === "function";
+    if (opts.signal && !takesOptions) {
       hostCoreGapNote(
         "dock factory test cancel",
         "the library's dock session has no cancel for the factory test",
       );
     }
-    const run = this.session.factoryTest(type);
+    let delivered = false;
+    const onText = (text) => {
+      delivered = true;
+      opts.onChunk?.(text, text);
+    };
+    const run = takesOptions
+      ? s.factoryTest(type, { onText, signal: opts.signal })
+      : s.factoryTest(type);
     this._factoryTest = run.catch(() => {});
     this.onFactoryTestStateChange?.("running");
     try {
       const r = await run;
-      if (r.report) opts.onChunk?.(r.report, r.report);
+      if (r.report && !delivered) opts.onChunk?.(r.report, r.report);
       /* Refused, unanswered or cut off with nothing printed: a failure, as
          the web SDK's rejects, rather than an empty report. */
       if (!r.complete && !r.report) {
@@ -384,6 +410,9 @@ export class HostCoreDockClient {
 
   async whenFactoryTestIdle() {
     await this._factoryTest;
+    if (typeof this.session?.whenFactoryTestIdle === "function") {
+      await this.session.whenFactoryTestIdle();
+    }
   }
 
   // --- Internals -------------------------------------------------------------------------------
