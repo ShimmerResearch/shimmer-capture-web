@@ -215,6 +215,40 @@ export class HostCoreDockClient {
     this._status("RTC set from host time");
   }
 
+  /**
+   * A dock property read, as the web SDK's wired getConfig. The page reads one,
+   * the real-world clock (`MAIN_PROCESSOR.CURR_LOCAL_TIME`), for the clock row
+   * and the drift panel (common/device-clock.js), and takes its eight bytes as
+   * 32768 Hz ticks. The library reads it as `readRealTimeClock`, in whole
+   * milliseconds (the Java driver's rule), so the ticks are rebuilt from those,
+   * to within a millisecond. Any other property is a gap.
+   */
+  async getConfig(arg) {
+    const clock = this._sdk.UART_PROP?.MAIN_PROCESSOR?.CURR_LOCAL_TIME;
+    if (!(arg === clock || (arg?.name === "CURR_LOCAL_TIME" && clock))) {
+      throw new HostCoreGapError(
+        `getConfig(${arg?.name ?? "?"})`,
+        "the dock client reads only the real-world clock property",
+      );
+    }
+    if (!this.session) throw new Error("not connected");
+    const ms = await this.session.readRealTimeClock();
+    if (typeof ms !== "number" || !Number.isFinite(ms)) {
+      throw new Error("the device did not give its clock");
+    }
+    hostCoreGapNote(
+      "dock: the clock's ticks",
+      "the library gives the clock in whole milliseconds, so its 32768 Hz ticks are rebuilt to within 1 ms",
+    );
+    let ticks = BigInt(Math.round(ms * 32.768));
+    const raw = new Uint8Array(8);
+    for (let i = 0; i < 8; i++) {
+      raw[i] = Number(ticks & 0xffn);
+      ticks >>= 8n;
+    }
+    return raw;
+  }
+
   // --- The configuration -----------------------------------------------------------------------
 
   /** The 384 configuration bytes. The first read after connecting, or after a
