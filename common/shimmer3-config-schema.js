@@ -22,8 +22,7 @@
  * object is passed in and feature-detected.
  *
  *   import {
- *     describeShimmer3Caps, LIVE_OVERLAYS, buildApplyPlan, EXG_MODES,
- *     SENSOR_GROUPS,
+ *     describeShimmer3Caps, LIVE_OVERLAYS, buildApplyPlan, SENSOR_GROUPS,
  *   } from "./common/shimmer3-config-schema.js";
  */
 
@@ -120,7 +119,9 @@ export function describeShimmer3Caps(client, mode) {
     pressureCalibration: has("readPressureCalibration") && mode !== "usb",
     rtc: has("setRtcTime") && has("getRtcTime"),
     ranges: has("setWrAccelRange") && has("setGyroRange"),
-    exg: has("enableEMG16Bit") && has("enableECG16Bit"),
+    /* The ExG block's banks go to the chips again after the image write, so
+       the client reads them back and calibrates at their gain (DEV-1651). */
+    exg: has("writeExgConfig"),
     sensors: has("setSensors"),
     battery: has("readBattery") || has("getBattery"),
     status: has("readStatus") || has("getStatus"),
@@ -267,38 +268,14 @@ const LIVE_ORDER = Object.freeze([
   "expPowerEnabled",
 ]);
 
-// ---------------------------------------------------------------------------
-// ExG mode presets
-// ---------------------------------------------------------------------------
-
-/**
- * The ExG configurations the SDK can install, as a single-choice preset.
- *
- * The ADS1292R register banks are 10 opaque bytes per chip. The schema
- * surfaces them as raw fields so they survive round-trip, but nobody
- * configures an ExG front end by typing register values: the SDK ships three
- * known-good banks and this list is the control that picks one.
- *
- * Choosing a mode also changes the sensor bitmap — `_writeExgPages` ORs
- * SENSOR_EXG1_16BIT | SENSOR_EXG2_16BIT into the current mask and calls
- * `setSensors` itself. That is why the ExG bits are excluded from
- * {@link SENSOR_GROUPS}: two controls owning the same bits would fight.
- *
- * `off` has no method — it means "leave the register banks alone", which is
- * what the raw ExG fields in the form are for.
- *
- * @type {readonly {id: string, label: string, method: string|null}[]}
+/*
+ * The ExG front end is configured by `common/exg-panel.js` (DEV-1651), not by
+ * a list here: the ADS1292R register banks are 10 opaque bytes per chip, which
+ * the schema surfaces as raw fields so they survive a round trip, and the panel
+ * writes them, with the ExG bits of the sensor bitmap, as Consensys's ECG/EMG
+ * tile does. That is why the ExG bits are excluded from {@link SENSOR_GROUPS}:
+ * two controls owning the same bits would fight.
  */
-export const EXG_MODES = Object.freeze([
-  { id: "off", label: "Leave ExG registers as stored", method: null },
-  { id: "emg16", label: "EMG, 16-bit", method: "enableEMG16Bit" },
-  { id: "ecg16", label: "ECG, 16-bit", method: "enableECG16Bit" },
-  {
-    id: "test16",
-    label: "Test signal, 16-bit",
-    method: "enableEXGTestSignal16Bit",
-  },
-]);
 
 // ---------------------------------------------------------------------------
 // Sensor grouping
@@ -313,7 +290,7 @@ export const EXG_MODES = Object.freeze([
  * table simply does not get a checkbox — it never gets a wrong one.
  *
  * The four ExG bits (SENSOR_EXG1/2_16BIT, SENSOR_EXG1/2_24BIT) are
- * deliberately absent: {@link EXG_MODES} owns them (see above).
+ * deliberately absent: the ExG block (`common/exg-panel.js`) owns them.
  *
  * @type {readonly {id: string, title: string, keys: readonly string[]}[]}
  */
@@ -392,8 +369,8 @@ export const SENSOR_LABELS = Object.freeze({
  * `updateSdLogConfig` is command 0x9C (`UPD_SDLOG_CFG_COMMAND`), which makes
  * the firmware regenerate the SD configuration file from the config bytes it
  * has just been given. `exgMode` is the only name here that is NOT a client
- * method: the ExG preset picks one of {@link EXG_MODES}, whose `method` field
- * carries the actual helper to call.
+ * method: it is the ExG register write, `writeExgConfig` with the banks the
+ * image holds.
  */
 const STEP_INFOMEM = "writeInfoMemBytes";
 const STEP_SDLOG = "updateSdLogConfig";
@@ -423,11 +400,13 @@ const STEP_REREAD = "readInfoMemBytes";
  *     then ranges, then expansion power. These overwrite the RUNNING config;
  *     without them the stored image and the streaming behaviour disagree
  *     until the next reboot.
- *  4. `exgMode` LAST of the setters, because `_writeExgPages` derives the
- *     ADS1292R oversampling ratio from `client.samplingRateHz`
- *     (getOversamplingRatioADS1292R) and then ORs the ExG bits into the
- *     current sensor mask. Run before the rate is set and it bakes in the old
- *     rate's ratio; run before `setSensors` and its bits are overwritten.
+ *  4. `exgMode` LAST of the setters: the register banks the image holds,
+ *     written to the chips with SET_EXG_REGS (0x61) and read back. The image
+ *     write has already stored them; this step is what makes the client
+ *     calibrate the next stream at their gain. Last, because the web SDK's
+ *     Shimmer3R client derives the ADS1292R oversampling ratio from
+ *     `client.samplingRateHz` as it writes, which the rate setter above has
+ *     just set.
  *  5. `inquiry` then a fresh InfoMem read — so the page's channel schema and
  *     its baseline image both come from the device rather than from what the
  *     page believes it wrote.
@@ -450,13 +429,13 @@ const STEP_REREAD = "readInfoMemBytes";
  * @param {"ble"|"rfcomm"|"usb"|string} [ctx.mode]
  * @param {boolean} [ctx.streaming] sensor is streaming right now
  * @param {boolean} [ctx.recording] sensor is logging to the card right now
- * @param {boolean} [ctx.exgModeChanged] the ExG preset control was changed
+ * @param {boolean} [ctx.exgModeChanged] the ExG register banks differ from
+ *   the sensor's
  * @param {boolean} [ctx.sensorsChanged] the sensor checkbox grid was changed.
  *   Needed as its own flag because the sensor bitmap is not a schema field, so
  *   it can never appear in the form's dirty set (see {@link LIVE_OVERLAYS})
  * @param {boolean} [ctx.samplingRateChanged] force the rate overlay even when
- *   the rate field itself is not dirty (an ExG mode change needs the ratio
- *   re-derived from the current rate)
+ *   the rate field itself is not dirty
  * @returns {{
  *   steps: {step: string, label: string, kind: "infomem"|"live"|"refresh"}[],
  *   blocked: string|null,
@@ -524,8 +503,8 @@ export function buildApplyPlan(dirtyKeys, ctx = {}) {
     steps.push({
       step: STEP_EXG,
       label:
-        "Install the ExG register banks (oversampling ratio derived from the " +
-        "sampling rate just applied)",
+        "Write the ExG register banks to the chips and read them back " +
+        "(the stream is calibrated at their gain)",
       kind: "live",
     });
   }

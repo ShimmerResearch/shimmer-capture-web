@@ -154,6 +154,11 @@ if (ENGINE !== "sdk" && ENGINE !== "core") {
 }
 console.log(`engine under test: ${ENGINE}`);
 
+/* The ExG card (DEV-1651) in Sensor Enables draws its settings as rows, not
+   .field boxes, where the ExG mode select it replaced was one. The form-size
+   checks below count .field boxes. */
+const EXG_BLOCK_EXTRA_FIELDS = -1;
+
 /**
  * How far down a 700px laptop viewport the tab strip may end.
  *
@@ -857,7 +862,7 @@ check(
 );
 check(
   "form + sensor grid + hex view built",
-  ident.fields === 39 &&
+  ident.fields === 39 + EXG_BLOCK_EXTRA_FIELDS &&
     ident.sensorBoxes === 17 &&
     ident.checked === 3 &&
     ident.hexRows === 24,
@@ -1717,7 +1722,7 @@ check(
     un.mac === "000666668091" &&
     un.imPill === "384 bytes read" &&
     un.rate === "102.4 Hz" &&
-    un.fields === 39,
+    un.fields === 39 + EXG_BLOCK_EXTRA_FIELDS,
   JSON.stringify(un),
 );
 
@@ -2328,7 +2333,7 @@ if (!brandUnknown) {
      what the BLE cap assertions below prove — an unidentified sensor keeps the
      shorter Shimmer3 cap, which is safe on either platform. */
     brandUnknown.idHw === "GSR+ (SR48-3-0)" &&
-      brandUnknown.fields === 39 &&
+      brandUnknown.fields === 39 + EXG_BLOCK_EXTRA_FIELDS &&
       brandUnknown.contextHw === 8 &&
       brandUnknown.maxAttr === 8 &&
       brandUnknown.derived === "AcmeWris" &&
@@ -4477,6 +4482,7 @@ const SDK_CONSUMERS = [
   "common/calibration-editor.js",
   "common/device-clock.js",
   "common/event-channel-panel.js",
+  "common/exg-panel.js",
   "common/factory-test-panel.js",
   "common/kinematic-block-editor.js",
   "common/rtc-drift-panel.js",
@@ -4771,58 +4777,93 @@ console.log("\n--- ExG presets ---");
 await goto(`${BASE}?mock=1&srBoard=47-4-0`);
 check("connect for the ExG pass", (await evaluate(CONNECT)) === "connected via mock");
 
-const exg = await evaluate(`
+/* The ExG block (DEV-1651): Consensys's ECG/EMG tile, as a row of mode tiles
+   (Off, ECG, EMG, ExG Test, Respiration), a gain for all four channels, a
+   resolution and the advanced settings. Every edit lands in the working image
+   (both banks and the ExG bits), so what is checked after Apply is the image
+   read back from the sensor, which is the same on both engines. */
+const EXG = `
+  const tile = (id) => document.getElementById('exgMode-' + id);
+  const settle = () => new Promise(r => setTimeout(r, 200));
+  const pick = async (id) => {
+    const t = tile(id);
+    t.checked = true;
+    t.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+  };
+  const choose = async (id, value) => {
+    const s = document.getElementById(id);
+    s.value = String(value);
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+  };
+  const apply = async () => {
+    document.getElementById('btnApply').click();
+    for (let i = 0; i < 150 && document.getElementById('btnApply').disabled; i++)
+      await new Promise(r => setTimeout(r, 100));
+    await new Promise(r => setTimeout(r, 900));
+  };
+  const hex = (a) => Array.from(a, b => b.toString(16).padStart(2, '0')).join(' ');
+  const bank = (key) => {
+    const v = document.querySelector('#configForm .field[data-field-key="' + key + '"] input')?.value ?? '';
+    return (v.replace(/[^0-9a-f]/gi, '').match(/../g) ?? []).map(h => h.toLowerCase());
+  };
+  const view = () => ({
+    modes: [...document.querySelectorAll('#exgModes input[name=exgMode]')]
+      .filter(i => !i.closest('label').hidden)
+      .map(i => ({ id: i.value, checked: i.checked, disabled: i.disabled,
+        title: i.closest('label').title })),
+    gain: document.getElementById('exgGain').selectedOptions[0]?.textContent ?? '',
+    gainDisabled: document.getElementById('exgGain').disabled,
+    resolution: document.getElementById('exgResolution').value,
+    state: document.getElementById('exgState').textContent,
+    streams: document.getElementById('exgStreams').textContent,
+    exg1: bank('exg1'),
+    exg2: bank('exg2'),
+  });
+`;
+
+const exgFirst = await evaluate(`${EXG}
+  return view();
+`);
+check(
+  "the ExG block offers Consensys's four modes and Off, Respiration included on an SR47",
+  ["off", "ecg", "emg", "test-signal", "respiration"].every((id) =>
+    exgFirst.modes.some((m) => m.id === id && !m.disabled),
+  ),
+  JSON.stringify(
+    exgFirst.modes.map((m) => `${m.id}${m.disabled ? " (disabled)" : ""}`),
+  ),
+);
+
+const exg = await evaluate(`${EXG}
   const t = window.mockTransport;
-  const sel = document.getElementById('exgMode');
-  const options = Array.from(sel.options).map(o => o.value);
-  sel.value = options.find(v => /test/i.test(v));
-  sel.dispatchEvent(new Event('change'));
-  await new Promise(r => setTimeout(r, 250));
+  await pick('test-signal');
+  const picked = view();
   const before = t.writes.length;
-  document.getElementById('btnApply').click();
-  for (let i=0;i<150 && document.getElementById('btnApply').disabled;i++)
-    await new Promise(r=>setTimeout(r,100));
-  await new Promise(r => setTimeout(r, 900));
-  const hex = (a) => Array.from(a, b => b.toString(16).padStart(2,'0')).join(' ');
+  await apply();
   const after = t.writes.slice(before).map(w => w.bytes);
-  const lines = Array.from(document.querySelectorAll('#log .log-line')).map(n => n.textContent);
-  const firstBank = after.findIndex(b => b[0] === 0x61);
+  const firstSet = after.findIndex(b => b[0] === 0x61);
   return {
-    options,
+    picked,
+    readBack: view(),
     banks: after.filter(b => b[0] === 0x61).map(b => ({ chip: b[1], regs: hex(b.slice(4)) })),
-    readBack: after.some(b => b[0] === 0x63),
-    /* A configuration read (GET_INFOMEM [0x8e, len, offLo, offHi]) that
-       covers both banks, bytes 10-29, before the first bank is written. */
-    imageReadFirst: after.slice(0, Math.max(firstBank, 0)).some(b =>
-      b[0] === 0x8e && (b[2] | (b[3] << 8)) <= 10 && (b[2] | (b[3] << 8)) + b[1] >= 30),
-    refused: lines.some(l => /refused .*ExG registers/i.test(l)),
+    getAfterSet: firstSet >= 0 && after.slice(firstSet).some(b => b[0] === 0x63),
+    confirm: window.__confirm ?? '',
+    refused: Array.from(document.querySelectorAll('#log .log-line'))
+      .some(n => /refused .*ExG registers/i.test(n.textContent)),
   };
 `);
-
 check(
-  "applying the ExG test signal reaches the wire on both chips",
-  exg.banks.length === 2 && !exg.refused,
-  exg.refused
-    ? "the sensor refused it"
-    : `${exg.banks.length} SET_EXG_REGS writes`,
+  "picking ExG Test puts the test-signal registers in the image at 24-bit, Consensys's default width",
+  /ExG Test, 24-bit, gain 1/.test(exg.picked.state) &&
+    exg.picked.resolution === "24bit",
+  exg.picked.state,
 );
-/* Not a blind write. The web SDK reads the chips first (GET_EXG_REGS).
-   host-core writes them from the configuration, where the banks live (bytes
-   10-29; the firmware answers GET_EXG_REGS from the same bytes), and it reads
-   the configuration back after its own configuration write, before it writes
-   the banks. */
 check(
-  ENGINE === "core"
-    ? "and it writes the banks from a configuration read that covers them, not blind"
-    : "and it reads the banks before writing them, as the driver does",
-  ENGINE === "core" ? exg.imageReadFirst === true : exg.readBack === true,
-  ENGINE === "core"
-    ? exg.imageReadFirst
-      ? "configuration bytes 10-29 read before SET_EXG_REGS"
-      : "no configuration read before SET_EXG_REGS -- blind write"
-    : exg.readBack
-      ? "GET_EXG_REGS sent first"
-      : "no GET_EXG_REGS -- blind write",
+  "and the confirm names the ExG change in words",
+  /ExG: .* → ExG Test, 24-bit, gain 1/.test(exg.confirm),
+  (exg.confirm.match(/ExG:[^\n]*/) ?? ["no ExG line"])[0],
 );
 /* CH1SET/CH2SET are regs[3] and regs[4]. Bits 6:4 are the PGA gain, and
    the Java driver writes 0x15 for the test signal: gain 1, test-signal input,
@@ -4834,16 +4875,122 @@ check(
    gain". It came from the commented-out byte array above
    SensorEXG.setEXGTestSignal, which is not what the driver writes, and the SDK
    carried the same mistake until 0.5.28 (DEV-1607). The 0x15 it called "the
-   old bundle's" was the right value. */
-const gains = exg.banks.map((w) => {
-  const b = w.regs.split(" ");
-  return [b[3], b[4]];
-});
+   old bundle's" was the right value.
+
+   Judged on the image read back after Apply, which is the sensor's own copy
+   on both engines. */
 check(
-  "with the Java driver's PGA gain for the test signal: 0x15, gain 1",
-  gains.length === 2 && gains.every(([a, b]) => a === "15" && b === "15"),
-  JSON.stringify(gains),
+  "after Apply the sensor holds the test signal at the Java driver's gain: 0x15, gain 1, on all four channels",
+  !exg.refused &&
+    exg.readBack.exg1[3] === "15" &&
+    exg.readBack.exg1[4] === "15" &&
+    exg.readBack.exg2[3] === "15" &&
+    exg.readBack.exg2[4] === "15",
+  exg.refused
+    ? "the sensor refused it"
+    : `chip 1 ${exg.readBack.exg1.join(" ")} | chip 2 ${exg.readBack.exg2.join(" ")}`,
 );
+check(
+  "and the block shows what was read back: ExG Test, 24-bit, gain 1",
+  exg.readBack.modes.find((m) => m.checked)?.id === "test-signal" &&
+    /ExG Test, 24-bit, gain 1/.test(exg.readBack.state) &&
+    exg.readBack.gain === "1",
+  `${exg.readBack.modes.find((m) => m.checked)?.id} | ${exg.readBack.state} | gain ${exg.readBack.gain}`,
+);
+/* The web SDK writes the banks to the chips again after the image and reads
+   them back, which is what moves its stream calibration to the new gain.
+   host-core's writeExgRegisters sends SET_EXG_REGS only for a chip that
+   differs from the configuration just written, so it has nothing to send. */
+if (ENGINE === "sdk") {
+  check(
+    "the web SDK writes both banks with SET_EXG_REGS and reads them back",
+    exg.banks.length === 2 && exg.getAfterSet,
+    `${exg.banks.length} SET_EXG_REGS writes, read back: ${exg.getAfterSet}`,
+  );
+}
+
+const resp = await evaluate(`${EXG}
+  await choose('exgResolution', '16bit');
+  await pick('respiration');
+  // Gain 8 is setting 5.
+  await choose('exgGain', 5);
+  const picked = view();
+  const phase32 = document.getElementById('exgKnob-respirationPhase').options.length;
+  await choose('exgKnob-respirationFrequency', 1);
+  const phase64 = document.getElementById('exgKnob-respirationPhase').options.length;
+  const refs = [...document.getElementById('exgKnob-referenceElectrode').options].map(o => o.textContent);
+  const knobsShown = [...document.querySelectorAll('[data-exg-knob]')]
+    .filter(w => !w.hidden).map(w => w.dataset.exgKnob);
+  await apply();
+  return { picked, phase32, phase64, refs, knobsShown, readBack: view() };
+`);
+check(
+  "Respiration at 16-bit, gain 8: chip 2 runs the respiration circuit and every channel is at gain 8",
+  /Respiration, 16-bit, gain 8/.test(resp.readBack.state) &&
+    resp.readBack.modes.find((m) => m.checked)?.id === "respiration" &&
+    // REG9 (index 8) bits 7 and 6: demodulation and modulation on.
+    (parseInt(resp.readBack.exg2[8], 16) & 0xc0) === 0xc0 &&
+    [
+      resp.readBack.exg1[3],
+      resp.readBack.exg1[4],
+      resp.readBack.exg2[3],
+      resp.readBack.exg2[4],
+    ].every((r) => (parseInt(r, 16) & 0x70) === 0x50),
+  `${resp.readBack.state} | chip 1 ${resp.readBack.exg1.join(" ")} | chip 2 ${resp.readBack.exg2.join(" ")}`,
+);
+check(
+  "the advanced settings are Consensys's for respiration, with the phase list following the frequency",
+  resp.knobsShown.includes("respirationFrequency") &&
+    resp.knobsShown.includes("leadOffDetection") &&
+    resp.phase32 === 16 &&
+    resp.phase64 === 8 &&
+    resp.refs.join(",") === "Fixed Potential",
+  `${resp.knobsShown.join(",")}; phases ${resp.phase32}/${resp.phase64}; refs ${resp.refs.join(",")}`,
+);
+
+/* The plot names the traces as the mode does (ECG LL-RA, not Exg1_CH1_24Bit),
+   and leaves out the channel ECG does not decode, as Consensys and
+   shimmer-host-core do. */
+const exgPlot = await evaluate(`${EXG}
+  await choose('exgResolution', '24bit');
+  await pick('ecg');
+  await apply();
+  const state = view().state;
+  document.querySelector('.tabs [data-tab="tabStream"]').click();
+  document.getElementById('btnStreamStart').click();
+  await new Promise(r => setTimeout(r, 2500));
+  const traces = [...document.querySelectorAll('.plot-panel canvas')]
+    .map(c => Chart.getChart(c))
+    .filter(ch => ch.options.plugins.title.text === 'ExG')
+    .flatMap(ch => ch.data.datasets.map(d => d.label));
+  document.getElementById('btnStreamStop').click();
+  await new Promise(r => setTimeout(r, 1500));
+  return { traces, state };
+`);
+check(
+  "streaming in ECG names the ExG traces by lead, and plots no unused chip 2 CH1",
+  /ECG, 24-bit/.test(exgPlot.state) &&
+    ["ECG LL-RA", "ECG LA-RA", "ECG Vx-RL"].every((n) =>
+      exgPlot.traces.some((t) => t.startsWith(n)),
+    ) &&
+    !exgPlot.traces.some((t) => /Exg2_CH1/.test(t)),
+  `${exgPlot.state} | ${JSON.stringify(exgPlot.traces)}`,
+);
+
+const exgOff = await evaluate(`${EXG}
+  const before = view();
+  await pick('off');
+  return { before, after: view() };
+`);
+check(
+  "Off clears the ExG bits only: the registers stay as they were and the gain greys out",
+  exgOff.after.modes.find((m) => m.checked)?.id === "off" &&
+    exgOff.after.gainDisabled &&
+    exgOff.after.exg1.join(" ") === exgOff.before.exg1.join(" ") &&
+    exgOff.after.exg2.join(" ") === exgOff.before.exg2.join(" "),
+  `${exgOff.after.modes.find((m) => m.checked)?.id}, gain disabled ${exgOff.after.gainDisabled}`,
+);
+await evaluate(`document.getElementById('btnDiscard').click();`);
 
 // ===========================================================================
 // The Test tab: the sensor's own factory self-test, the clock-drift monitor
@@ -6648,17 +6795,18 @@ check(
 );
 
 const exgRule = await evaluate(`${RULES}
-  const mode = document.getElementById('exgMode');
   await tick(${B.INT_A0}, true);
-  mode.value = [...mode.options].map(o => o.value).find(v => v !== 'off' && v !== mode.value);
-  mode.dispatchEvent(new Event('change', { bubbles: true }));
+  const ecg = document.getElementById('exgMode-ecg');
+  ecg.checked = true;
+  ecg.dispatchEvent(new Event('change', { bubbles: true }));
   await new Promise(r => setTimeout(r, 200));
-  return { chosen: mode.value, intA0: box(${B.INT_A0}).checked,
+  const chosen = document.querySelector('#exgModes input[name=exgMode]:checked')?.value ?? 'none';
+  return { chosen, intA0: box(${B.INT_A0}).checked,
     expPower: expPower(), banner: banner() };
 `);
 check(
   "choosing an ExG mode clears the ADC channels ExG cannot share with",
-  exgRule.chosen !== "off" && !exgRule.intA0 && exgRule.expPower === "1",
+  exgRule.chosen === "ecg" && !exgRule.intA0 && exgRule.expPower === "1",
   `${exgRule.chosen}: intA0=${exgRule.intA0} expPower=${exgRule.expPower}`,
 );
 
@@ -6731,8 +6879,10 @@ check(
 const gated = await evaluate(`${RULES}
   const b = (bit) => { const x = box(bit); return { disabled: x.disabled,
     title: (x.closest('label')?.title ?? '').replace(/\\s+/g, ' ') }; };
+  const mode = (id) => { const x = document.getElementById('exgMode-' + id);
+    return { disabled: x.disabled, title: x.closest('label')?.title ?? '' }; };
   return { gsr: b(${B.GSR}), bridge: b(${B.BRIDGE}),
-    exgMode: document.getElementById('exgMode').disabled };
+    exgMode: mode('ecg').disabled, respiration: mode('respiration') };
 `);
 check(
   "a sensor this board cannot have is greyed out, with the board named",
@@ -6742,12 +6892,19 @@ check(
 check(
   "and the ExG control this board CAN carry stays live",
   /* An SR37 is an ExG board, so the ExG control must NOT be gated — and the
-     `disabled === false` half of that is a select's default, true of a page
+     `disabled === false` half of that is a control's default, true of a page
      with no gating at all. Paired with the GSR box above, which this same
      board must gate, the two together can only both hold if the gating ran
      and discriminated. */
   gated.exgMode === false && gated.gsr.disabled === true,
   `exgMode disabled=${gated.exgMode}, GSR disabled=${gated.gsr.disabled}`,
+);
+check(
+  "but Respiration is refused on an SR37, which has no respiration circuit, and says it needs the SR47",
+  /* The Java driver offers it on the ExG-unified board only
+     (listOfCompatibleVersionInfoExgRespiration). */
+  gated.respiration.disabled && /SR47/.test(gated.respiration.title),
+  `disabled=${gated.respiration.disabled}: ${gated.respiration.title}`,
 );
 check(
   "the bridge amplifier is refused on a Shimmer3R at all",
@@ -6765,7 +6922,7 @@ check(
 const blankBoard = await evaluate(`${RULES}
   return { disabled: [...document.querySelectorAll('[data-sensor-bit]')]
     .filter(b => b.disabled).map(b => b.dataset.sensorKey).sort(),
-    exgMode: document.getElementById('exgMode').disabled };
+    exgMode: document.getElementById('exgMode-ecg').disabled };
 `);
 check(
   "a blank board carries no board sensor: GSR, ExG, the bridge and the internal ADCs are refused",
@@ -7648,6 +7805,7 @@ const evtUp = await evaluate(
 );
 check(
   "the form gains byte 232's three fields, and only then",
+  // Schema fields only ([data-field-key]), so the ExG block's are not counted.
   evtUp.has && evtUp.fields === 41,
   `${evtUp.fields} fields`,
 );
@@ -8068,7 +8226,7 @@ check(
   "a v1.01.025 build without audio is asked once, its silence read as no, and the form is unchanged",
   audSilent.probes === 1 &&
     audSilent.hidden &&
-    audSilent.fields === 39 &&
+    audSilent.fields === 39 + EXG_BLOCK_EXTRA_FIELDS &&
     !/audio/i.test(audSilent.flags) &&
     /audio: not in this firmware/.test(audSilent.said),
   JSON.stringify(audSilent),
@@ -8104,7 +8262,7 @@ check(
   "the form gains byte 233's Audio Recording and Sound Level fields, and the audio card shows",
   audUp.probes === 1 &&
     audUp.field &&
-    audUp.fields === 41 &&
+    audUp.fields === 41 + EXG_BLOCK_EXTRA_FIELDS &&
     !audUp.hidden &&
     /records audio while it logs to SD/.test(audUp.support),
   `${audUp.fields} fields | ${audUp.support}`,
