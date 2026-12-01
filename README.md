@@ -427,7 +427,8 @@ It reads and writes over **every** link, USB-C included. There is no dock
 equivalent of the Bluetooth GET_RWC command, but the dock protocol has a
 read-only `CURR_LOCAL_TIME` property that answers with the same eight bytes in
 the same unit, so the two paths are interchangeable — `common/device-clock.js`
-picks whichever the current link has. (An earlier version of this page said
+picks whichever the current link has. The page reads it when it connects, over
+USB-C as over Bluetooth. (An earlier version of this page said
 the clock could be set but not read back over USB. That was true of the page,
 not of the link: it tested for the Bluetooth method and gave up, while the
 capability it gated the button on already counted the dock property. So the

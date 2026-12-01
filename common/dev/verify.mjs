@@ -5157,7 +5157,9 @@ for (const [fn, flags] of Object.entries(MUST_EXPLAIN)) {
    invisible on a Shimmer3R (hardware id 10 decides) and silent on a Shimmer3
    (it just offers the wrong option tables). Checked at source level because
    the wrong answer is still a well-formed one. */
-const radioConnect = fnBody(pageSrc, "afterConnectRadio") ?? "";
+/* `readIdentity`, where the one connect sequence every link runs asks a
+   Bluetooth client for its identity. */
+const radioConnect = fnBody(pageSrc, "readIdentity") ?? "";
 check(
   "the SR board comes from the id page, not from the card-memory page",
   radioConnect.includes("readSrBoard()") &&
@@ -5168,10 +5170,12 @@ check(
     ? "readSrBoard"
     : "still reading the wrong page",
 );
+/* One call site: the connect sequence is one for every link, so the
+   generation is inferred once, from the board it read. */
 check(
   "and the generation is inferred from that same read, not a second one",
-  (pageSrc.match(/inferShimmer3Generation\(/g) ?? []).length === 2 &&
-    (pageSrc.match(/boardId: srBoard\.boardId/g) ?? []).length === 2,
+  (pageSrc.match(/inferShimmer3Generation\(/g) ?? []).length === 1 &&
+    (pageSrc.match(/boardId: srBoard\.boardId/g) ?? []).length === 1,
   `${(pageSrc.match(/inferShimmer3Generation\(/g) ?? []).length} call sites, ` +
     `${(pageSrc.match(/boardId: srBoard\.boardId/g) ?? []).length} fed from srBoard`,
 );

@@ -3770,12 +3770,15 @@ const OTA_STATUS = Object.freeze({ OK: 0, UNSUPPORTED: 1, VERIFY_FAILED: 3 });
 
 /**
  * A stand-in for the `BluetoothDevice` a real BLE link would carry, exposing
- * only the module's OTA service — enough for `runIf820OtaUpdate` to run end to
- * end against the mock sensor.
+ * only the module's OTA service — enough for `runIf820OtaUpdate`, or
+ * shimmer-host-core's update channel (its `BleLink`'s), to run end to end
+ * against the mock sensor.
  *
  * The mock link itself is a LoopbackTransport, not Web Bluetooth, so the
  * SDK's own `updateBtModuleFirmware` refuses it; the page swaps that method
- * for one that drives this device instead (see `setUpMock` in index.html).
+ * for one that drives this device instead (see `setUpMock` in index.html). On
+ * the host-core engine the page hands this device to the client
+ * (`moduleUpdateDevice`), and the library's update runs on it.
  *
  * @param {object} [opts]
  * @param {number} [opts.byteDelayMs=0] pause per data write, so a progress
@@ -3800,6 +3803,10 @@ export function createMockIf820OtaDevice(opts = {}) {
   let expected = 0;
   let connected = true;
   const listeners = new Set();
+  /* `gattserverdisconnected` listeners on the device, as a BluetoothDevice
+     has them: shimmer-host-core's update channel watches the connection
+     through them (DEV-1602). */
+  const dropListeners = new Set();
 
   const control = {
     value: null,
@@ -3889,8 +3896,14 @@ export function createMockIf820OtaDevice(opts = {}) {
       return gatt;
     },
     disconnect() {
+      if (!connected) return;
       connected = false;
       disconnects++;
+      // As Chrome fires it: after the call returns.
+      setTimeout(() => {
+        for (const l of [...dropListeners])
+          l({ type: "gattserverdisconnected" });
+      }, 0);
     },
     async getPrimaryService(uuid) {
       if (uuid !== IF820_OTA_UUID.SERVICE) {
@@ -3909,7 +3922,15 @@ export function createMockIf820OtaDevice(opts = {}) {
   };
 
   return {
+    id: "mock-if820",
+    name: "Shimmer3R-MOCK",
     gatt,
+    addEventListener(type, l) {
+      if (type === "gattserverdisconnected") dropListeners.add(l);
+    },
+    removeEventListener(type, l) {
+      if (type === "gattserverdisconnected") dropListeners.delete(l);
+    },
     commands,
     writes,
     received: () => Uint8Array.from(received),
