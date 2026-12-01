@@ -44,11 +44,15 @@ export const SR_EXG_UNIFIED = 47;
  *
  * @type {readonly {id: string, label: string, hint: string}[]}
  */
+/* The test signal is CONFIG2's INT_TEST and TEST_FREQ bits: a 1 Hz square wave of
+   ±(VREFP - VREFN) / 2400, about ±1 mV on the 2.42 V reference (TI ADS1292R datasheet,
+   SBAS502C, section 8.6.1.3, Table 19). The Java driver and the web SDK label TEST_FREQ
+   "1 kHz Square Wave", which is wrong. */
 export const EXG_PANEL_MODES = Object.freeze([
   { id: "off", label: "Off", hint: "Chips not sampled" },
   { id: "ecg", label: "ECG", hint: "LL-RA, LA-RA, Vx-RL" },
   { id: "emg", label: "EMG", hint: "Two channels" },
-  { id: "test-signal", label: "ExG Test", hint: "1 kHz square wave" },
+  { id: "test-signal", label: "ExG Test", hint: "1 Hz square wave" },
   { id: "respiration", label: "Respiration", hint: "ECG leads + RESP" },
 ]);
 
@@ -58,7 +62,7 @@ const MODE_STREAMS = Object.freeze({
   ecg: "Streams ECG LL-RA and LA-RA from chip 1 and Vx-RL from chip 2.",
   emg: "Streams EMG CH1 and CH2 from chip 1. Chip 2 is powered down.",
   "test-signal":
-    "Streams the chips' internal 1 kHz square wave on all four channels, to check the signal path without electrodes.",
+    "Streams the chips' internal test signal on all four channels, a 1 Hz square wave of about ±1 mV, to check the signal path without electrodes.",
   respiration:
     "Streams ECG LL-RA and LA-RA from chip 1, and Vx-RL and the respiration signal from chip 2.",
   custom:
