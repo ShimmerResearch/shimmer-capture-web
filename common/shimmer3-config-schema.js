@@ -69,7 +69,7 @@
  *   exg: boolean, sensors: boolean, battery: boolean, status: boolean,
  *   sdTransfer: boolean, branding: boolean, factoryTest: boolean,
  *   ledToggle: boolean, rtcRead: boolean, eventChannel: boolean,
- *   audio: boolean,
+ *   audio: boolean, configurationWrite: {label: string, live: boolean}|null,
  * }}
  */
 export function describeShimmer3Caps(client, mode) {
@@ -166,6 +166,16 @@ export function describeShimmer3Caps(client, mode) {
        GET_AUDIO_STATUS, which the dock protocol does not carry. This says the
        page CAN ask; the sensor's answer decides the rest. */
     audio: has("supportsAudio") && has("getAudioStatus") && mode !== "usb",
+    /* Not a boolean: what this client's configuration write does, when the
+       client says (DEV-1647), as `{ label, live }`; otherwise null. The
+       host-core clients say, because their write isn't the web SDK's: the
+       library writes only what changed and reads it back, and no live setters
+       follow (`live: false`). {@link buildApplyPlan} takes the first step's
+       wording from `label`, so the confirmation lists what is sent. */
+    configurationWrite:
+      typeof client?.configurationWrite?.label === "string"
+        ? client.configurationWrite
+        : null,
   };
 }
 
@@ -458,11 +468,21 @@ export function buildApplyPlan(dirtyKeys, ctx = {}) {
   const steps = [];
 
   const blocked = applyBlockedReason(ctx, caps);
+  /* A client that describes its own configuration write (the host-core
+     engine, DEV-1647) gets its own wording for step 1, and with `live: false`
+     no live setters: its write already reaches the running configuration.
+     The firmware's SET_INFOMEM copies into the same storedConfig that
+     SET_SENSORS, SET_SAMPLING_RATE and the range setters write, and the
+     sampling rate is read from there (log-and-stream-common
+     shimmer_bt_uart.c, shimmer_config.c ShimConfig_storedConfigSet and
+     ShimConfig_getSamplingRateHz). */
+  const write = caps.configurationWrite ?? null;
 
   // 1-2. Stored configuration.
   steps.push({
     step: STEP_INFOMEM,
-    label: "Write the configuration image (InfoMem pages D, C, B)",
+    label:
+      write?.label ?? "Write the configuration image (InfoMem pages D, C, B)",
     kind: "infomem",
   });
   if (caps.sdlog !== false) {
@@ -474,7 +494,7 @@ export function buildApplyPlan(dirtyKeys, ctx = {}) {
   }
 
   // 3. Live overlays, in firmware-mandated order, for the dirty subset only.
-  for (const configKey of LIVE_ORDER) {
+  for (const configKey of write?.live === false ? [] : LIVE_ORDER) {
     const overlay = LIVE_OVERLAYS[configKey];
     if (!overlay) continue;
     const needed =

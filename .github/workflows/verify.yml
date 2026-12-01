@@ -130,7 +130,13 @@ jobs:
           # describes, so a listed check that starts passing has to fail the
           # build. Elsewhere it is a note, or nobody could run the pass on a
           # laptop without editing the baseline first.
-          VERIFY_CRC='${{ matrix.crc }}' VERIFY_STRICT_BASELINE=1 node common/dev/verify.mjs
+          #
+          # The engine is named, not left to the page's default (DEV-1647).
+          # Only the web SDK can run here for now: shimmer-host-core's build
+          # (vendor/logandstream/) is git-ignored while the library is private,
+          # and the pass refuses to call a fallback host-core. The host-core
+          # variant joins this matrix in the commit that adds that build.
+          VERIFY_ENGINE=sdk VERIFY_CRC='${{ matrix.crc }}' VERIFY_STRICT_BASELINE=1 node common/dev/verify.mjs
           status=$?
           if [ "$status" != "0" ]; then
             echo "--- chrome ---"; tail -40 "$RUNNER_TEMP/chrome.log" || true

@@ -42,6 +42,24 @@ node common/dev/verify.mjs 9333
 The SDK is vendored in `vendor/` and updated with `./sync-local-sdk.ps1` — see
 [`vendor/README.md`](./vendor/README.md). Never hand-copy it.
 
+## Which engine runs the page
+
+Two engines can sit under the same page. **shimmer-host-core** is Shimmer's one
+implementation of the LogAndStream protocol and device model, built as
+WebAssembly, and it is the default. The **web SDK**'s own protocol code is the
+other. Either way the web SDK still supplies the Web Bluetooth and Web Serial
+links, the configuration schema and the CSV recorder.
+
+- The header says which runs: `SDK 0.5.28`, say, is the web SDK build, and the
+  pill beside it is the engine — `host-core 0.1.0 · ABI 33 · ccecefb` gives the
+  library's version, its ABI version and the commit it was built from (a `+`
+  after the commit means it was built with uncommitted changes). The log
+  repeats it at startup, with the branch and when it was synced.
+- Click the engine pill to switch, which reloads the page (and so closes any
+  link). `?engine=sdk` and `?engine=core` choose in the URL.
+- If host-core won't load, the page runs on the web SDK, marks the pill and
+  says why in the log.
+
 ## Where this came from
 
 This page was one demo among many in
