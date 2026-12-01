@@ -6812,6 +6812,13 @@
                    back to the same sensor without the picker. */
           device,
           defaultWriteWithResponse: true,
+          /* Each write in pieces of at most 20 bytes (DEV-1645): the IF820's
+                   module firmware v1.4.16.16, on every Shimmer3R shipped, never
+                   answers a write of 64 bytes or more, so a configuration's
+                   132-byte SET_INFOMEM sent whole went unACKed and the link
+                   dropped. Undefined on an SDK before 0.5.43, which then writes
+                   each command whole, as it always did. */
+          maxWriteBytes: defaults.BLE_MAX_WRITE_BYTES,
           debug: false,
           logTag: "[Shimmer3R:ble]",
         });

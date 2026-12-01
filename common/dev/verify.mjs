@@ -6728,25 +6728,26 @@ check(
   "connect an ECG/EMG board for the gating pass",
   (await evaluate(CONNECT)) === "connected via mock",
 );
-const gated = await evaluate(`${RULES}
+const GATED = `${RULES}
   const b = (bit) => { const x = box(bit); return { disabled: x.disabled,
     title: (x.closest('label')?.title ?? '').replace(/\\s+/g, ' ') }; };
   return { gsr: b(${B.GSR}), bridge: b(${B.BRIDGE}),
-    exgMode: document.getElementById('exgMode').disabled };
-`);
+    exgMode: document.getElementById('exgMode').disabled,
+    hw: document.getElementById('idHw').textContent };
+`;
+const gated = await evaluate(GATED);
 check(
   "a sensor this board cannot have is greyed out, with the board named",
   gated.gsr.disabled && /SR37|ECG\/EMG/.test(gated.gsr.title),
   gated.gsr.title.slice(0, 130),
 );
 check(
-  "and the ExG control this board CAN carry stays live",
-  /* An SR37 is an ExG board, so the ExG control must NOT be gated — and the
-     `disabled === false` half of that is a select's default, true of a page
-     with no gating at all. Paired with the GSR box above, which this same
-     board must gate, the two together can only both hold if the gating ran
-     and discriminated. */
-  gated.exgMode === false && gated.gsr.disabled === true,
+  "and on a Shimmer3R the SR37's ExG is refused too: only an SR47 carries it there",
+  /* The Java driver takes only the SR47 for ExG on a Shimmer3R
+     (Configuration.java's listOfCompatibleVersionInfoExgGeneral), and the web
+     SDK follows it from 0.5.42 (DEV-1654). The Shimmer3 pass below is where an
+     SR37's ExG control has to stay live. */
+  gated.exgMode === true && gated.gsr.disabled === true,
   `exgMode disabled=${gated.exgMode}, GSR disabled=${gated.gsr.disabled}`,
 );
 check(
@@ -6755,6 +6756,24 @@ check(
      would stream nothing whatever board is fitted. */
   gated.bridge.disabled && /Shimmer3R/.test(gated.bridge.title),
   gated.bridge.title.slice(0, 130),
+);
+
+// The Shimmer3R's own ExG board, the SR47
+await goto(`${BASE}?mock=1&srBoard=47-4-0`);
+check(
+  "connect a Shimmer3R with an SR47 ExG board for the gating pass",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const gated47 = await evaluate(GATED);
+check(
+  "and the ExG control this board CAN carry stays live",
+  /* An SR47 is the Shimmer3R's ExG board, so the ExG control must NOT be
+     gated — and the `disabled === false` half of that is a select's default,
+     true of a page with no gating at all. Paired with the GSR box, which this
+     same board must gate, the two together can only both hold if the gating
+     ran and discriminated. */
+  gated47.exgMode === false && gated47.gsr.disabled === true,
+  `${gated47.hw}: exgMode disabled=${gated47.exgMode}, GSR disabled=${gated47.gsr.disabled}`,
 );
 
 await goto(`${BASE}?mock=1&srBoard=none`);
