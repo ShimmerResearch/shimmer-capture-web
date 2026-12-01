@@ -9589,7 +9589,13 @@ const tailBench = await evaluate(`${TAIL}
   await until(() => lines().some((l) => FINISHING.test(l)), 3000);
   const during = look();
   const ok = await until(offered, 3000);
-  return { during, ok, after: look(), ms: Math.round(performance.now() - t0),
+  const ms = Math.round(performance.now() - t0);
+  const after = look();
+  /* The page logs that the stop has finished before it lets the controls go,
+     but the log draws its lines on the next frame, so the line can reach the
+     DOM a frame after the controls do: wait for it rather than race it. */
+  await until(() => lines().some((l) => /has finished the stop/.test(l)), 1000);
+  return { during, ok, after, ms,
     reads: statusReads() - reads0, warned: falseWarnings(),
     said: lines().filter((l) => /finish/.test(l)) };
 `);
@@ -9664,7 +9670,10 @@ const tailBoth = await evaluate(`${TAIL}
   const during = look();
   const ok = await until(offered, 5000);
   window.mockTransport.status.stopTail(0);
-  return { sawHeld, during, ok, after: look(), warned: falseWarnings(),
+  const after = look();
+  // The finished line can reach the DOM a frame after the controls (above).
+  await until(() => lines().some((l) => /has finished the stop/.test(l)), 1000);
+  return { sawHeld, during, ok, after, warned: falseWarnings(),
     said: lines().filter((l) => /finish/.test(l)) };
 `);
 check(

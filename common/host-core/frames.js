@@ -316,11 +316,20 @@ const TIMESTAMP_BITS = 24;
  * A clock read stands until the next one, across stream restarts: each stream
  * binds it to its own first sample, since the library's counter unwrapping
  * starts again with each stream.
+ *
+ * A clock that was never set anchors nothing (`setClockSet(false)`, from the
+ * status's "RTC set" bit, status byte 0 bit 2). It counts from the device's
+ * last reset, so samples placed by it would land in 1970: the stream is
+ * placed by **host** instead, as with no read. The library's own timeline
+ * (C ABI 32) and the web SDK's StreamTimeline have the same rule.
  */
 export function createTimeline() {
   const modulo = 2 ** TIMESTAMP_BITS;
   let request = null;
   let anchor = null;
+  /* Whether the device's clock has been set: true, false, or null when no
+     status has said. The device's, not a stream's, so reset() keeps it. */
+  let clockSet = null;
   let hostOffset = Infinity;
   let hostAnchor = null;
   let firstCycle = null;
@@ -371,6 +380,19 @@ export function createTimeline() {
       request = null;
       anchor = null;
     },
+    /**
+     * Whether the device's clock has been set, from its status's "RTC set"
+     * bit: `false` and a clock read anchors no stream, which is placed by
+     * this host's clock instead; `null` (not known) uses the read. A stream
+     * already placed is not moved.
+     */
+    setClockSet(set) {
+      clockSet = set;
+    },
+    /** As last told: true, false, or null. */
+    get clockSet() {
+      return clockSet;
+    },
     /** A new stream: its first sample binds the anchor again. */
     reset() {
       anchor = null;
@@ -389,7 +411,12 @@ export function createTimeline() {
       const cycle = Math.floor(unwrapped / modulo);
       if (firstCycle === null) firstCycle = cycle;
       wraps = cycle - firstCycle;
-      if (!anchor && request && Number.isFinite(arrivalMs)) {
+      if (
+        !anchor &&
+        request &&
+        clockSet !== false &&
+        Number.isFinite(arrivalMs)
+      ) {
         bind(unwrapped, arrivalMs);
       }
       if (anchor) {
@@ -406,7 +433,13 @@ export function createTimeline() {
     /** As the web SDK's `timelineState`, which the page reads. */
     get state() {
       const a = anchor;
-      const source = a?.source ?? request?.kind ?? (hostAnchor ? "host" : null);
+      /* A read of a clock never set will place nothing: the next stream goes
+         by this host's clock, and says so before its first sample. */
+      const requested = request && clockSet !== false ? request.kind : null;
+      const source =
+        a?.source ??
+        requested ??
+        (hostAnchor || (request && clockSet === false) ? "host" : null);
       return {
         source,
         anchorHostMs: a?.hostMs ?? hostAnchor?.hostMs ?? null,
