@@ -16,11 +16,16 @@
 const VENDOR = new URL("../../vendor/logandstream/", import.meta.url);
 
 /** The engine a page gets when neither the URL nor a standing choice names
- * one: "core" (shimmer-host-core) or "sdk" (the web SDK). */
-export const DEFAULT_ENGINE = "core";
+ * one: "core" (shimmer-host-core) or "sdk" (the web SDK).
+ *
+ * The web SDK for now. The library's build (`vendor/logandstream/`) is
+ * git-ignored while shimmer-host-core is private, so the published page has
+ * no host-core to run. This becomes "core" in the commit that adds that build
+ * (DEV-1647), together with verify.mjs's default-engine check. */
+export const DEFAULT_ENGINE = "sdk";
 
 /** The developer's standing choice, for a harness that builds its own URLs
- * (verify.mjs): `localStorage["shimmerCapture.engine"] = "sdk"`. */
+ * (verify.mjs): `localStorage["shimmerCapture.engine"] = "core"`. */
 export const ENGINE_STORAGE_KEY = "shimmerCapture.engine";
 
 /** An engine's name as the URL or a standing choice may spell it, or null. */

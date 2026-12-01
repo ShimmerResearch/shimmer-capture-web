@@ -1444,9 +1444,9 @@
                predates one of these exports then degrades to a warning instead of
                breaking the page's import. */
       import * as sdk from "./vendor/shimmer-web-sdk.esm.js";
-      /* DEV-1602: shimmer-host-core's library under this page in place of the
-               web SDK's client; the default engine since DEV-1647, and
-               ?engine=sdk runs the web SDK. The library itself is loaded on
+      /* DEV-1602: ?engine=core puts shimmer-host-core's library under this page
+               in place of the web SDK's client; DEFAULT_ENGINE (DEV-1647) says
+               which a page with no choice gets. The library itself is loaded on
                demand (load.js), so a page on the web SDK never fetches it. */
       import {
         DEFAULT_ENGINE,
@@ -1666,15 +1666,15 @@
         : "SDK (unknown build)";
 
       // =====================================================================
-      // The engine (DEV-1602; host-core by default since DEV-1647)
+      // The engine (DEV-1602, DEV-1647)
       // =====================================================================
 
       /**
-       * The engine behind every link: shimmer-host-core's library, through
+       * The engine behind every link: the web SDK's Shimmer3RClient and
+       * WiredShimmerClient, or shimmer-host-core's library, through
        * `HostCoreShimmerClient` for the Bluetooth links and the mock and
-       * `HostCoreDockClient` for USB-C / the dock; or, with ?engine=sdk, the
-       * web SDK's Shimmer3RClient and WiredShimmerClient. `DEFAULT_ENGINE`
-       * says which a page opened with no choice gets.
+       * `HostCoreDockClient` for USB-C / the dock. `DEFAULT_ENGINE` says
+       * which a page opened with no choice gets; ?engine= overrides it.
        *
        * A library that will not load leaves the page on the web SDK, saying
        * so, rather than leaving it with no engine at all.
@@ -1696,7 +1696,7 @@
           log.log(
             `engine: ${hostCoreInfo.detail}; loaded in ${hostCore.loadMs.toFixed(0)} ms` +
               (engineChoice.from === "default"
-                ? " (the default engine; ?engine=sdk runs the web SDK's)"
+                ? " (the default engine; ?engine=sdk runs the web SDK)"
                 : ""),
           );
         } catch (err) {
@@ -1707,10 +1707,15 @@
           );
         }
       } else {
+        const why = {
+          url: "by ?engine=sdk",
+          stored: "by this browser's standing choice",
+          default: "the default engine; ?engine=core runs shimmer-host-core",
+        }[engineChoice.from];
         log.log(
-          `engine: the web SDK's own protocol code, by ${engineChoice.from === "url" ? "?engine=sdk" : "this browser's standing choice"}` +
-            (DEFAULT_ENGINE === "core"
-              ? " (the default is shimmer-host-core)"
+          `engine: the web SDK's own protocol code (${why})` +
+            (DEFAULT_ENGINE === "core" && engineChoice.from !== "default"
+              ? "; the default is shimmer-host-core"
               : ""),
         );
       }

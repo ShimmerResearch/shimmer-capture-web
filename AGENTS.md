@@ -34,13 +34,15 @@ repository's root, not the current directory; an absolute path is used as given.
 better habit — the same bundle is vendored into `verisense-device-console` and
 `webBLEDemos`, and they are not allowed to drift.
 
-## The host-core engine (DEV-1602, the default since DEV-1647)
+## The host-core engine (`?engine=core`, DEV-1602 and DEV-1647)
 
-The page runs its links (BLE, Classic, USB-C and the mock) on shimmer-host-core's
+The page can run its links (BLE, Classic, USB-C and the mock) on shimmer-host-core's
 library, its TypeScript binding over the core built as WebAssembly, instead of the
 web SDK's `Shimmer3RClient` and `WiredShimmerClient`. `DEFAULT_ENGINE` in
-`common/host-core/load.js` says which engine a page opened with no choice gets;
-`?engine=sdk` runs the web SDK. `common/host-core/client.js` is the client's
+`common/host-core/load.js` says which engine a page opened with no choice gets. It
+is the web SDK until host-core's build is committed here, and then host-core,
+changed in that same commit together with `EXPECTED_DEFAULT` in `verify.mjs`.
+`common/host-core/client.js` is the client's
 surface on the library's `ShimmerSession`, `dock-client.js` the dock client's on
 its `DockSession`, and anything they cannot do throws a `HostCoreGapError` that
 `window.__hostCoreGaps()` counts.
@@ -56,9 +58,9 @@ reloads the page on the other engine.
 That fills `vendor/logandstream/`, which git ignores and **must stay ignored**:
 shimmer-host-core is private, this repository is public, and Pages serves `main`.
 The adapter itself carries none of the library and may be pushed. Without
-`vendor/logandstream/`, the page falls back to the web SDK, marks the engine pill
-and logs why. Once shimmer-host-core is public, its build is committed here as the
-web SDK's is, and only then does the default reach the live page.
+`vendor/logandstream/`, `?engine=core` falls back to the web SDK, marks the engine
+pill and logs why. Once shimmer-host-core is public, its build is committed here as
+the web SDK's is, and the default switches to host-core in the same commit.
 
 Where the engines differ by design, the library's behaviour is not a gap:
 

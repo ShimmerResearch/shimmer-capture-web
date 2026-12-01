@@ -44,11 +44,14 @@ The SDK is vendored in `vendor/` and updated with `./sync-local-sdk.ps1` — see
 
 ## Which engine runs the page
 
-Two engines can sit under the same page. **shimmer-host-core** is Shimmer's one
-implementation of the LogAndStream protocol and device model, built as
-WebAssembly, and it is the default. The **web SDK**'s own protocol code is the
-other. Either way the web SDK still supplies the Web Bluetooth and Web Serial
-links, the configuration schema and the CSV recorder.
+Two engines can sit under the same page. The **web SDK**'s own protocol code is
+the default. **shimmer-host-core** is Shimmer's one implementation of the
+LogAndStream protocol and device model, built as WebAssembly, and runs with
+`?engine=core` where its build is present. The published page doesn't have that
+build yet, so there `?engine=core` falls back to the web SDK; host-core becomes
+the default once its build ships with the page. Either way the web SDK still
+supplies the Web Bluetooth and Web Serial links, the configuration schema and the
+CSV recorder.
 
 - The header says which runs: `SDK 0.5.28`, say, is the web SDK build, and the
   pill beside it is the engine — `host-core 0.1.0 · ABI 33 · ccecefb` gives the

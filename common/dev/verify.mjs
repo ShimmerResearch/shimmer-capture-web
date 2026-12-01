@@ -232,7 +232,10 @@ const TEST = `
 
 // ===========================================================================
 console.log("\n--- framed (BLE-like) ---");
-await goto(`${BASE}?mock=1`);
+/* The engine is in this first URL too, before the standing choice below can
+   be set: a first load on the page's default would try host-core where the
+   library isn't there, as in CI, and log its 404s as console errors. */
+await goto(`${BASE}?mock=1&engine=${ENGINE}`);
 /* One localStorage key survives between runs and changes what the page looks
    like: whether the log drawer is open. A previous run (or a hand probe) that
    left it open makes the plot-width check below measure the wrong thing, so
@@ -275,7 +278,12 @@ await goto(`${BASE}?mock=1`);
    library's version, its ABI version and the commit it was built from, so a
    report can say which build ran. It is a link to the same page on the other
    engine. And the rules that pick the engine: the URL, then the standing
-   choice, then DEFAULT_ENGINE, which is host-core. */
+   choice, then DEFAULT_ENGINE.
+
+   EXPECTED_DEFAULT is the policy, pinned here so that the default changes
+   only on purpose: the web SDK until host-core's build is committed beside
+   the page, then host-core, in that same commit (DEV-1647). */
+const EXPECTED_DEFAULT = "sdk";
 {
   const pill = await evaluate(`
     const p = document.getElementById('enginePill');
@@ -283,6 +291,7 @@ await goto(`${BASE}?mock=1`);
              href: p.getAttribute('href') ?? '', warn: p.classList.contains('warn') };
   `);
   const other = ENGINE === "core" ? "sdk" : "core";
+  const notDefault = EXPECTED_DEFAULT === "core" ? "sdk" : "core";
   check(
     "the engine pill names the engine, with host-core's version, ABI and commit",
     ENGINE === "core"
@@ -317,12 +326,12 @@ await goto(`${BASE}?mock=1`);
     try {
       out.none = m.chooseEngine('?mock=1');
       out.bogusNone = m.chooseEngine('?engine=bogus');
-      out.toDefault = m.urlForEngine(m.DEFAULT_ENGINE, 'http://h/?engine=sdk&mock=1');
-      out.toOther = m.urlForEngine(m.DEFAULT_ENGINE === 'core' ? 'sdk' : 'core', 'http://h/?mock=1');
-      localStorage.setItem(key, 'sdk');
-      /* The standing choice is the web SDK, so host-core has to be named in
-         the URL even though it is the default, or the page would stay put. */
-      out.coreOverStored = m.urlForEngine('core', 'http://h/?mock=1');
+      out.toDefault = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?engine=${notDefault}&mock=1');
+      out.toOther = m.urlForEngine('${notDefault}', 'http://h/?mock=1');
+      localStorage.setItem(key, '${notDefault}');
+      /* The standing choice is the other engine, so the default has to be
+         named in the URL, or the page would stay put. */
+      out.defaultOverStored = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?mock=1');
     } finally {
       if (saved === null) localStorage.removeItem(key);
       else localStorage.setItem(key, saved);
@@ -330,9 +339,9 @@ await goto(`${BASE}?mock=1`);
     return out;
   `);
   check(
-    "host-core is the default engine; the URL wins, then the standing choice",
-    rules.def === "core" &&
-      rules.none.engine === "core" &&
+    `the default engine is ${EXPECTED_DEFAULT === "core" ? "host-core" : "the web SDK"}; the URL wins, then the standing choice`,
+    rules.def === EXPECTED_DEFAULT &&
+      rules.none.engine === EXPECTED_DEFAULT &&
       rules.none.from === "default" &&
       rules.url[0].engine === "sdk" &&
       rules.url[1].engine === "core" &&
@@ -341,16 +350,17 @@ await goto(`${BASE}?mock=1`);
       rules.bogusStored.engine === ENGINE &&
       rules.bogusStored.from === "stored" &&
       rules.bogusStored.ignored === "bogus" &&
-      rules.bogusNone.engine === "core" &&
+      rules.bogusNone.engine === EXPECTED_DEFAULT &&
       rules.bogusNone.ignored === "bogus",
     JSON.stringify(rules),
   );
   check(
     "a link to the default engine drops ?engine, unless a standing choice would override it",
     rules.toDefault === "http://h/?mock=1" &&
-      new URL(rules.toOther).searchParams.get("engine") === "sdk" &&
-      new URL(rules.coreOverStored).searchParams.get("engine") === "core",
-    JSON.stringify([rules.toDefault, rules.toOther, rules.coreOverStored]),
+      new URL(rules.toOther).searchParams.get("engine") === notDefault &&
+      new URL(rules.defaultOverStored).searchParams.get("engine") ===
+        EXPECTED_DEFAULT,
+    JSON.stringify([rules.toDefault, rules.toOther, rules.defaultOverStored]),
   );
 }
 check(

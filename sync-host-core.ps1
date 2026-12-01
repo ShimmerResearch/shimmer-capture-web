@@ -7,9 +7,10 @@ param(
 )
 
 # DEV-1602: copies shimmer-host-core's TypeScript binding and its core, built as
-# WebAssembly, into vendor/logandstream/: the page's default engine since
-# DEV-1647, and with ?engine=core before it. source.json beside it records the
-# version, ABI and commit the page shows in its header.
+# WebAssembly, into vendor/logandstream/, which the page runs on with
+# ?engine=core (DEFAULT_ENGINE in common/host-core/load.js says which engine a
+# page with no choice gets). source.json beside it records the version, ABI and
+# commit the page shows in its header (DEV-1647).
 #
 # vendor/logandstream/ is git-ignored, and must stay so: shimmer-host-core is
 # private, this repository is public, and GitHub Pages serves this repository's
