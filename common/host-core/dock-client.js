@@ -273,6 +273,26 @@ export class HostCoreDockClient {
     return Uint8Array.from(this.session.configuration);
   }
 
+  /**
+   * What a configuration write does on this engine, for the Apply plan's
+   * first step (buildApplyPlan, DEV-1647): by default the library sets the
+   * device's clock to this host's first, as Consensys does (DEV-1642), then
+   * sends the changed chunks and reads them back. The dock protocol has no
+   * live setters, so none follow.
+   */
+  get configurationWrite() {
+    /* A library before C ABI 31 has no such setting, and sets no clock. */
+    const clock = this.session?.clockWithConfiguration === true;
+    return {
+      label:
+        (clock
+          ? "Set the sensor's clock to this computer's, then write"
+          : "Write") +
+        " the configuration chunks that changed, then read them back",
+      live: false,
+    };
+  }
+
   /** Writes the 384 configuration bytes: the library sends the changed
    * chunks, then reads them back. Fails when it was refused or not read back
    * as written. */

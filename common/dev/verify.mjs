@@ -102,6 +102,14 @@ const check = (name, pass, detail) => {
     `${pass ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`,
   );
 };
+/* A check that cannot run on this engine (DEV-1647): reported as skipped,
+   with why, rather than passed. Only for a difference the engines have by
+   design; anything else is a failure. */
+const skipped = [];
+const skipCheck = (name, why) => {
+  skipped.push({ name, why });
+  console.log(`SKIP  ${name}  — ${why}`);
+};
 
 async function goto(url) {
   await send("Page.navigate", { url });
@@ -131,6 +139,20 @@ async function goto(url) {
    three separate causes, none of them reachable with the CRC off. CI runs both
    variants, the CRC-off one non-blocking. */
 const CRC_MODE = process.env.VERIFY_CRC ?? "2";
+
+/* The engine the pass runs the page on (DEV-1647): "sdk", the vendored web
+   SDK, or "core", shimmer-host-core's library. Chosen here, never left to the
+   page's default, so that changing the default doesn't silently change what
+   this pass tests. It goes in through the page's own standing-choice key, so
+   every goto below gets it without each URL carrying it; and the pass checks
+   the page is really on that engine, because the page falls back to the web
+   SDK when the library won't load, and a fallback must not pass as host-core.
+   "core" needs vendor/logandstream/ (sync-host-core.ps1). */
+const ENGINE = process.env.VERIFY_ENGINE ?? "sdk";
+if (ENGINE !== "sdk" && ENGINE !== "core") {
+  throw new Error(`VERIFY_ENGINE must be "sdk" or "core", not "${ENGINE}"`);
+}
+console.log(`engine under test: ${ENGINE}`);
 
 /**
  * How far down a 700px laptop viewport the tab strip may end.
@@ -162,6 +184,39 @@ const CONNECT = `
   return document.getElementById('connPill').textContent;
 `;
 
+/**
+ * Connect to the mock opened with `hw=none`, a sensor that NACKs
+ * GET_DEVICE_VERSION and so never says which hardware it is. Resolves true
+ * when connected, so the caller goes on to what an unidentified sensor gets.
+ *
+ * host-core needs the version and hardware to connect, so it refuses such a
+ * sensor (by design, DEV-1602): there the check is that the page isn't left
+ * connected and says why, and this resolves false.
+ */
+const UNIDENTIFIED_ON_CORE =
+  "host-core needs the sensor's version and hardware to connect, and this one won't say";
+async function connectUnidentified(name) {
+  if (ENGINE !== "core") {
+    const connected = (await evaluate(CONNECT)) === "connected via mock";
+    check(name, connected);
+    return connected;
+  }
+  const r = await evaluate(`
+    ${CONNECT.replace("return document.getElementById('connPill').textContent;", "")}
+    for (let i = 0; i < 80 && /connecting/.test(document.getElementById('connPill').textContent); i++)
+      await new Promise(r => setTimeout(r, 100));
+    return { pill: document.getElementById('connPill').textContent,
+      said: [...document.querySelectorAll('#log .log-line, .toast')].some(n =>
+        /GET_SHIMMER_VERSION|GET_DEVICE_VERSION|hardware/i.test(n.textContent)) };
+  `);
+  check(
+    `${name}: not connected on host-core, and told why`,
+    r.pill === "disconnected" && r.said,
+    JSON.stringify(r),
+  );
+  return false;
+}
+
 /* The Test tab's two panels, reached the way the page itself labels them:
    by data-role rather than by id, because both are shared modules that render
    into a host element and nothing outside them should depend on their
@@ -177,7 +232,10 @@ const TEST = `
 
 // ===========================================================================
 console.log("\n--- framed (BLE-like) ---");
-await goto(`${BASE}?mock=1`);
+/* The engine is in this first URL too, before the standing choice below can
+   be set: a first load on the page's default would try host-core where the
+   library isn't there, as in CI, and log its 404s as console errors. */
+await goto(`${BASE}?mock=1&engine=${ENGINE}`);
 /* One localStorage key survives between runs and changes what the page looks
    like: whether the log drawer is open. A previous run (or a hand probe) that
    left it open makes the plot-width check below measure the wrong thing, so
@@ -193,9 +251,118 @@ await evaluate(
       or a button held for the read. Its own section near the end turns it
       back on, at a test interval. */
    try { localStorage.setItem('shimmerCaptureBatteryRefresh', 'off'); } catch {}
+   try { localStorage.setItem('shimmerCapture.engine', '${ENGINE}'); } catch {}
    return 1;`,
 );
 await goto(`${BASE}?mock=1`);
+{
+  const running = await evaluate(`return window.__engine ?? null`);
+  check(
+    `the page runs on the engine under test (${ENGINE})`,
+    running === ENGINE,
+    `window.__engine is ${JSON.stringify(running)}`,
+  );
+  if (running !== ENGINE) {
+    console.log(
+      `\nThe page is not on the ${ENGINE} engine, so nothing below would test it.` +
+        (ENGINE === "core"
+          ? " Is vendor/logandstream/ there (sync-host-core.ps1)?"
+          : ""),
+    );
+    ws.close();
+    process.exit(1);
+  }
+}
+
+/* The engine pill (DEV-1647): it names the engine, and on host-core the
+   library's version, its ABI version and the commit it was built from, so a
+   report can say which build ran. It is a link to the same page on the other
+   engine. And the rules that pick the engine: the URL, then the standing
+   choice, then DEFAULT_ENGINE.
+
+   EXPECTED_DEFAULT is the policy, pinned here so that the default changes
+   only on purpose: the web SDK until host-core's build is committed beside
+   the page, then host-core, in that same commit (DEV-1647). */
+const EXPECTED_DEFAULT = "sdk";
+{
+  const pill = await evaluate(`
+    const p = document.getElementById('enginePill');
+    return { tag: p.tagName, text: p.textContent.trim(), title: p.title,
+             href: p.getAttribute('href') ?? '', warn: p.classList.contains('warn') };
+  `);
+  const other = ENGINE === "core" ? "sdk" : "core";
+  const notDefault = EXPECTED_DEFAULT === "core" ? "sdk" : "core";
+  check(
+    "the engine pill names the engine, with host-core's version, ABI and commit",
+    ENGINE === "core"
+      ? /^host-core \d+\.\d+\.\d+ · ABI \d+ · [0-9a-f]{7}\+?$/.test(
+          pill.text,
+        ) &&
+          /shimmer-host-core \d+\.\d+\.\d+, ABI \d+, commit [0-9a-f]{7}/.test(
+            pill.title,
+          )
+      : pill.text === "engine web SDK",
+    JSON.stringify(pill),
+  );
+  check(
+    `the engine pill links to this page on the other engine (${other}), and is not marked`,
+    pill.tag === "A" &&
+      new URL(pill.href, BASE).searchParams.get("engine") === other &&
+      new URL(pill.href, BASE).searchParams.get("mock") === "1" &&
+      !pill.warn,
+    pill.href,
+  );
+  const rules = await evaluate(`
+    const m = await import(new URL('common/host-core/load.js', document.baseURI).href);
+    const key = m.ENGINE_STORAGE_KEY;
+    const saved = localStorage.getItem(key);
+    const out = {
+      def: m.DEFAULT_ENGINE,
+      url: [m.chooseEngine('?engine=sdk'), m.chooseEngine('?engine=core'),
+            m.chooseEngine('?engine=host-core')],
+      bogusStored: m.chooseEngine('?engine=bogus'),
+    };
+    localStorage.removeItem(key);
+    try {
+      out.none = m.chooseEngine('?mock=1');
+      out.bogusNone = m.chooseEngine('?engine=bogus');
+      out.toDefault = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?engine=${notDefault}&mock=1');
+      out.toOther = m.urlForEngine('${notDefault}', 'http://h/?mock=1');
+      localStorage.setItem(key, '${notDefault}');
+      /* The standing choice is the other engine, so the default has to be
+         named in the URL, or the page would stay put. */
+      out.defaultOverStored = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?mock=1');
+    } finally {
+      if (saved === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, saved);
+    }
+    return out;
+  `);
+  check(
+    `the default engine is ${EXPECTED_DEFAULT === "core" ? "host-core" : "the web SDK"}; the URL wins, then the standing choice`,
+    rules.def === EXPECTED_DEFAULT &&
+      rules.none.engine === EXPECTED_DEFAULT &&
+      rules.none.from === "default" &&
+      rules.url[0].engine === "sdk" &&
+      rules.url[1].engine === "core" &&
+      rules.url[2].engine === "core" &&
+      rules.url.every((c) => c.from === "url") &&
+      rules.bogusStored.engine === ENGINE &&
+      rules.bogusStored.from === "stored" &&
+      rules.bogusStored.ignored === "bogus" &&
+      rules.bogusNone.engine === EXPECTED_DEFAULT &&
+      rules.bogusNone.ignored === "bogus",
+    JSON.stringify(rules),
+  );
+  check(
+    "a link to the default engine drops ?engine, unless a standing choice would override it",
+    rules.toDefault === "http://h/?mock=1" &&
+      new URL(rules.toOther).searchParams.get("engine") === notDefault &&
+      new URL(rules.defaultOverStored).searchParams.get("engine") ===
+        EXPECTED_DEFAULT,
+    JSON.stringify([rules.toDefault, rules.toOther, rules.defaultOverStored]),
+  );
+}
 check(
   "mock button offered under ?mock=1",
   await evaluate(`return !document.getElementById('btnMock').hidden`),
@@ -695,6 +862,9 @@ const apply = await evaluate(`
     else seq[seq.length-1].n++;
   }
   return { elapsedMs: Math.round(performance.now()-t0), seq, confirm: window.__confirm,
+    /* Each SET_INFOMEM's [length, offset]: [0x8c, len, offLo, offHi, ...]. */
+    infomemWrites: window.mockTransport.writes.map(w => w.bytes)
+      .filter(b => b[0] === 0x8c).map(b => [b[1], b[2] | (b[3] << 8)]),
     dirtyHidden: document.getElementById('dirtyPill').hidden,
     changedAfter: document.querySelectorAll('.hexview-byte.changed').length,
     row0: [...document.querySelectorAll('.hexview-row')][0].textContent };
@@ -702,21 +872,41 @@ const apply = await evaluate(`
 const opString = apply.seq
   .map((s) => s.op + (s.n > 1 ? "x" + s.n : ""))
   .join(" ");
-// The image goes out as three whole 128-byte SET_INFOMEM pages (0x8c x3), on
-// BLE too, from SDK 0.5.25. Released firmware keeps calibration only from a
-// chunk starting at 0 or 128, so the 64-byte BLE chunks (x6) before it lost the
-// gyro, mag and WR accel calibration (DEV-1562, DEV-1564).
+// The web SDK: the image goes out as three whole 128-byte SET_INFOMEM pages
+// (0x8c x3), on BLE too, from SDK 0.5.25. Released firmware keeps calibration
+// only from a chunk starting at 0 or 128, so the 64-byte BLE chunks (x6)
+// before it lost the gyro, mag and WR accel calibration (DEV-1562, DEV-1564).
+// Then 0x9C, and the live setters for what changed: sensors, the rate, the WR
+// accel range.
+//
+// host-core (DEV-1647): the library writes only the page that changed, here
+// page 0 as one 128-byte chunk from offset 0, then reads the configuration
+// (0x8e x3), the calibration dump (0x9a x2) and the channel list back, as the
+// Java driver's writeConfigBytes does. No live setters follow, and none are
+// needed: the firmware's SET_INFOMEM copies into the same storedConfig the
+// setters write, and the running rate is read from there (log-and-stream-common
+// shimmer_bt_uart.c, shimmer_config.c). Then the page's own 0x9C, inquiry and
+// re-read.
 check(
   "apply runs the firmware's order",
-  opString === "0x8cx3 0x9c 0x08 0x01 0x05 0x09 0x01 0x8ex3",
-  opString,
+  ENGINE === "core"
+    ? opString === "0x8c 0x8ex3 0x9ax2 0x01 0x9c 0x01 0x8ex3" &&
+        JSON.stringify(apply.infomemWrites) === "[[128,0]]"
+    : opString === "0x8cx3 0x9c 0x08 0x01 0x05 0x09 0x01 0x8ex3",
+  `${opString}; SET_INFOMEM [length, offset] ${JSON.stringify(apply.infomemWrites)}`,
 );
+/* The confirmation lists the steps that will run, so on host-core it lists
+   the library's write and no live setters: four steps, not seven. */
 check(
-  "apply confirm lists changes and the 7 steps",
+  `apply confirm lists changes and the ${ENGINE === "core" ? 4 : 7} steps`,
   /Sampling Rate: 640 . 160/.test(apply.confirm) &&
     /WR Accel Range/.test(apply.confirm) &&
     /Enabled sensors: 0x0000E0 . 0x0400E0/.test(apply.confirm) &&
-    /7\. Re-read the configuration image/.test(apply.confirm),
+    (ENGINE === "core"
+      ? /1\. Write the configuration pages that changed/.test(apply.confirm) &&
+        !/to the running configuration/.test(apply.confirm) &&
+        /4\. Re-read the configuration image/.test(apply.confirm)
+      : /7\. Re-read the configuration image/.test(apply.confirm)),
   apply.confirm.split("\n").filter(Boolean).length + " lines",
 );
 check(
@@ -1993,13 +2183,12 @@ check(
 // ===========================================================================
 console.log("\n--- device naming: a sensor that will not identify itself ---");
 await goto(`${BASE}?mock=1&hw=none`);
-check(
+const brandUnknown = (await connectUnidentified(
   "connect to a sensor that refuses GET_DEVICE_VERSION",
-  (await evaluate(CONNECT)) === "connected via mock",
-);
-const brandUnknown = await evaluate(
-  BRAND +
-    `
+))
+  ? await evaluate(
+      BRAND +
+        `
   document.querySelector('.tabs [data-tab="tabBrand"]').click();
   for (let i = 0; i < 60 && !window.brandEditor.record(); i++)
     await new Promise(r => setTimeout(r, 100));
@@ -2023,33 +2212,45 @@ const brandUnknown = await evaluate(
     warned: [...document.querySelectorAll('#log .log-line')]
       .filter(l => /did not report its hardware version, so this page assumes/.test(l.textContent)).length };
 `,
-);
-check(
-  "an unidentified sensor keeps the SHORT BLE cap, even though the config form defaulted to a Shimmer3R",
-  /* The hardware line leads with the BOARD when the sensor will not say which
+    )
+  : null;
+if (!brandUnknown) {
+  skipCheck(
+    "an unidentified sensor keeps the SHORT BLE cap, even though the config form defaulted to a Shimmer3R",
+    UNIDENTIFIED_ON_CORE,
+  );
+  skipCheck(
+    "and it declines to call the record stock or custom, rather than guessing",
+    UNIDENTIFIED_ON_CORE,
+  );
+} else {
+  check(
+    "an unidentified sensor keeps the SHORT BLE cap, even though the config form defaulted to a Shimmer3R",
+    /* The hardware line leads with the BOARD when the sensor will not say which
      platform it is: "unknown hardware GSR+" reads like a fault, and the SR
      code is the useful half. That the platform is genuinely still unknown is
      what the BLE cap assertions below prove — an unidentified sensor keeps the
      shorter Shimmer3 cap, which is safe on either platform. */
-  brandUnknown.idHw === "GSR+ (SR48-3-0)" &&
-    brandUnknown.fields === 39 &&
-    brandUnknown.contextHw === 8 &&
-    brandUnknown.maxAttr === 8 &&
-    brandUnknown.derived === "AcmeWris" &&
-    /longer than 8 characters/.test(brandUnknown.overCap.error) &&
-    brandUnknown.overCap.write &&
-    brandUnknown.warned === 1,
-  `cap ${brandUnknown.contextHw}, maxlength ${brandUnknown.maxAttr}, derived "${brandUnknown.derived}", "${brandUnknown.overCap.error}"`,
-);
-check(
-  "and it declines to call the record stock or custom, rather than guessing",
-  brandUnknown.isStock === null &&
-    brandUnknown.pill === "valid" &&
-    /did not report which hardware it is/.test(brandUnknown.note) &&
-    brandUnknown.stats.device === "not identified" &&
-    /on a Shimmer3, .*on a Shimmer3R/.test(brandUnknown.preview),
-  `${brandUnknown.pill} — ${brandUnknown.preview}`,
-);
+    brandUnknown.idHw === "GSR+ (SR48-3-0)" &&
+      brandUnknown.fields === 39 &&
+      brandUnknown.contextHw === 8 &&
+      brandUnknown.maxAttr === 8 &&
+      brandUnknown.derived === "AcmeWris" &&
+      /longer than 8 characters/.test(brandUnknown.overCap.error) &&
+      brandUnknown.overCap.write &&
+      brandUnknown.warned === 1,
+    `cap ${brandUnknown.contextHw}, maxlength ${brandUnknown.maxAttr}, derived "${brandUnknown.derived}", "${brandUnknown.overCap.error}"`,
+  );
+  check(
+    "and it declines to call the record stock or custom, rather than guessing",
+    brandUnknown.isStock === null &&
+      brandUnknown.pill === "valid" &&
+      /did not report which hardware it is/.test(brandUnknown.note) &&
+      brandUnknown.stats.device === "not identified" &&
+      /on a Shimmer3, .*on a Shimmer3R/.test(brandUnknown.preview),
+    `${brandUnknown.pill} — ${brandUnknown.preview}`,
+  );
+}
 
 // ===========================================================================
 // Device naming over a link with no soft restart.
@@ -2477,17 +2678,26 @@ check(
     calWrite.gyroUntouched,
   `on the wire ${calWrite.onWire}`,
 );
+/* The web SDK follows the last chunk with UPD_CALIB_DUMP (0x9B). host-core
+   doesn't (DEV-1647): the firmware applies the dump when its last chunk is in,
+   doing what UPD_CALIB_DUMP does (log-and-stream-common shimmer_bt_uart.c,
+   SET_CALIB_DUMP: ShimCalib_ramWrite returns 1, then
+   ShimCalib_calibDumpToConfigBytesAndSdHeaderAll), so the command would only
+   repeat it. */
 check(
-  "the write starts at offset 0 and runs forward, then asks the firmware to apply it",
+  ENGINE === "core"
+    ? "the write starts at offset 0 and runs forward, and the firmware applies it at the last chunk"
+    : "the write starts at offset 0 and runs forward, then asks the firmware to apply it",
   calWrite.offsets[0] === 0 &&
     calWrite.offsets.every(
       (o, i) =>
         i === 0 || o === calWrite.offsets[i - 1] + calWrite.sizes[i - 1],
     ) &&
     calWrite.sizes.reduce((a, b) => a + b, 0) === 209 &&
-    calWrite.upd === 1 &&
+    calWrite.upd === (ENGINE === "core" ? 0 : 1) &&
+    calWrite.deviceHasIt &&
     calWrite.discarded === 0,
-  `${calWrite.sizes.join("+")} bytes at offsets ${calWrite.offsets.join(", ")}`,
+  `${calWrite.sizes.join("+")} bytes at offsets ${calWrite.offsets.join(", ")}, ${calWrite.upd} UPD_CALIB_DUMP`,
 );
 check(
   "the confirmation names the store and shows the value that moves",
@@ -2797,11 +3007,10 @@ const calUnknownBefore = await evaluate(`
     sensors: P().querySelectorAll('[data-cal-sensor]').length,
   };
 `);
-check(
+const calUnknown = (await connectUnidentified(
   "connect to a sensor that refuses GET_DEVICE_VERSION",
-  (await evaluate(CONNECT)) === "connected via mock",
-);
-const calUnknown = await evaluate(`
+))
+  ? await evaluate(`
   ${CAL}
   document.querySelector('.tabs [data-tab=tabCal]').click();
   return { after: {
@@ -2810,20 +3019,27 @@ const calUnknown = await evaluate(`
     lnAccel: cells('lnAccel', 'sens'),
     reads: window.mockTransport.writes.filter(w => w.bytes[0] === 0x9a).length,
   } };
-`);
-check(
-  "an unidentified sensor gets its sensor cards from the dump the connect read fetched",
-  calUnknownBefore.unknownCard &&
-    calUnknownBefore.sensors === 0 &&
-    /Connect a sensor, or load a saved dump/.test(calUnknownBefore.text) &&
-    !calUnknown.after.unknownCard &&
-    calUnknown.after.sensors.length === 7 &&
-    calUnknown.after.lnAccel === "1674,1670,1673" &&
-    // Two pages, from the connect handshake alone — nobody pressed Read.
-    calUnknown.after.reads === 2,
-  `${calUnknownBefore.sensors} cards before connecting, ${calUnknown.after.sensors.length} after, ` +
-    `${calUnknown.after.reads} dump page reads`,
-);
+`)
+  : null;
+if (!calUnknown) {
+  skipCheck(
+    "an unidentified sensor gets its sensor cards from the dump the connect read fetched",
+    UNIDENTIFIED_ON_CORE,
+  );
+} else
+  check(
+    "an unidentified sensor gets its sensor cards from the dump the connect read fetched",
+    calUnknownBefore.unknownCard &&
+      calUnknownBefore.sensors === 0 &&
+      /Connect a sensor, or load a saved dump/.test(calUnknownBefore.text) &&
+      !calUnknown.after.unknownCard &&
+      calUnknown.after.sensors.length === 7 &&
+      calUnknown.after.lnAccel === "1674,1670,1673" &&
+      // Two pages, from the connect handshake alone — nobody pressed Read.
+      calUnknown.after.reads === 2,
+    `${calUnknownBefore.sensors} cards before connecting, ${calUnknown.after.sensors.length} after, ` +
+      `${calUnknown.after.reads} dump page reads`,
+  );
 
 // ---- the capability key, and which links actually have the dump commands
 const calCaps = await evaluate(`
@@ -2989,6 +3205,13 @@ const tapLong = await evaluate(`
   let error = null;
   try {
     const page = await client.readInfoMem(0, 128);
+    /* The page with one byte changed, then the page as it was. host-core
+       writes only what changed (DEV-1647), so an unchanged page would send
+       nothing. Byte 29 is the second ExG chip's last register, which this
+       board, with no ExG, doesn't use. */
+    const edited = Uint8Array.from(page);
+    edited[29] ^= 0x01;
+    await client.writeInfoMem(0, edited);
     await client.writeInfoMem(0, page);
     await client.readCalibDump();
   } catch (e) {
@@ -3858,6 +4081,11 @@ check(
 );
 
 const opened = await evaluate(`
+  /* More than a drawer's worth of log, so sticking to the tail means
+     something. The web SDK's own logging used to provide it; on host-core
+     (DEV-1647) the log is shorter, so the check makes its own: each call
+     warns at once while disconnected. */
+  for (let i = 0; i < 30; i++) await window.sdBrowser.measureLinkSpeed();
   document.getElementById('btnLogDrawer').click();
   await new Promise(r => requestAnimationFrame(r));
   const d = document.getElementById('logDrawer');
@@ -4083,14 +4311,24 @@ check(
 );
 
 await goto(`${BASE}?mock=1&hw=none`);
-check("connect to a sensor that will not say its hardware", (await evaluate(CONNECT)) === "connected via mock");
-const unknownHw = await evaluate(SD_REFUSAL);
-check(
-  "a sensor that does not report its hardware version gets no SD tab, and is told why",
-  refusedSd(unknownHw) &&
-    /did not report its hardware version/.test(unknownHw.banner),
-  unknownHw.banner.slice(0, 90) + "…",
-);
+if (
+  await connectUnidentified(
+    "connect to a sensor that will not say its hardware",
+  )
+) {
+  const unknownHw = await evaluate(SD_REFUSAL);
+  check(
+    "a sensor that does not report its hardware version gets no SD tab, and is told why",
+    refusedSd(unknownHw) &&
+      /did not report its hardware version/.test(unknownHw.banner),
+    unknownHw.banner.slice(0, 90) + "…",
+  );
+} else {
+  skipCheck(
+    "a sensor that does not report its hardware version gets no SD tab, and is told why",
+    UNIDENTIFIED_ON_CORE,
+  );
+}
 
 // ===========================================================================
 // Every panel competes for one link, so every panel's "why can't I" text has
@@ -4430,7 +4668,11 @@ await send("Emulation.setTimezoneOverride", { timezoneId: "" });
 
 // ===========================================================================
 console.log("\n--- ExG presets ---");
-await goto(`${BASE}?mock=1`);
+/* On an ExG board, an SR47 (DEV-1647). A Shimmer3R has the ExG settings only
+   with one (the Java driver's listOfCompatibleVersionInfoExgGeneral), and
+   host-core writes no ExG registers on any other board; on the mock's default
+   board this pass tested a write a real sensor would have no chips for. */
+await goto(`${BASE}?mock=1&srBoard=47-4-0`);
 check("connect for the ExG pass", (await evaluate(CONNECT)) === "connected via mock");
 
 const exg = await evaluate(`
@@ -4448,10 +4690,15 @@ const exg = await evaluate(`
   const hex = (a) => Array.from(a, b => b.toString(16).padStart(2,'0')).join(' ');
   const after = t.writes.slice(before).map(w => w.bytes);
   const lines = Array.from(document.querySelectorAll('#log .log-line')).map(n => n.textContent);
+  const firstBank = after.findIndex(b => b[0] === 0x61);
   return {
     options,
     banks: after.filter(b => b[0] === 0x61).map(b => ({ chip: b[1], regs: hex(b.slice(4)) })),
     readBack: after.some(b => b[0] === 0x63),
+    /* A configuration read (GET_INFOMEM [0x8e, len, offLo, offHi]) that
+       covers both banks, bytes 10-29, before the first bank is written. */
+    imageReadFirst: after.slice(0, Math.max(firstBank, 0)).some(b =>
+      b[0] === 0x8e && (b[2] | (b[3] << 8)) <= 10 && (b[2] | (b[3] << 8)) + b[1] >= 30),
     refused: lines.some(l => /refused .*ExG registers/i.test(l)),
   };
 `);
@@ -4463,10 +4710,23 @@ check(
     ? "the sensor refused it"
     : `${exg.banks.length} SET_EXG_REGS writes`,
 );
+/* Not a blind write. The web SDK reads the chips first (GET_EXG_REGS).
+   host-core writes them from the configuration, where the banks live (bytes
+   10-29; the firmware answers GET_EXG_REGS from the same bytes), and it reads
+   the configuration back after its own configuration write, before it writes
+   the banks. */
 check(
-  "and it reads the banks before writing them, as the driver does",
-  exg.readBack === true,
-  exg.readBack ? "GET_EXG_REGS sent first" : "no GET_EXG_REGS -- blind write",
+  ENGINE === "core"
+    ? "and it writes the banks from a configuration read that covers them, not blind"
+    : "and it reads the banks before writing them, as the driver does",
+  ENGINE === "core" ? exg.imageReadFirst === true : exg.readBack === true,
+  ENGINE === "core"
+    ? exg.imageReadFirst
+      ? "configuration bytes 10-29 read before SET_EXG_REGS"
+      : "no configuration read before SET_EXG_REGS -- blind write"
+    : exg.readBack
+      ? "GET_EXG_REGS sent first"
+      : "no GET_EXG_REGS -- blind write",
 );
 /* CH1SET/CH2SET are regs[3] and regs[4]. Bits 6:4 are the PGA gain, and
    the Java driver writes 0x15 for the test signal: gain 1, test-signal input,
@@ -8721,9 +8981,12 @@ check(
     brIdle.timers === 1,
   `early ${brIdle.early}, read at +${brIdle.elapsed} ms, title "${brIdle.title}", ${brIdle.timers} timer(s)`,
 );
+/* The web SDK logs a GET_VBATT status line for the connect's read, which
+   proves the pattern matches; host-core logs none for it (DEV-1647), so there
+   the check is only that the poll adds none either. */
 check(
   "the poll's read keeps the SDK's status lines out of the log, and an unchanged reading adds none",
-  brIdle.echoedAtConnect >= 1 &&
+  (ENGINE === "core" || brIdle.echoedAtConnect >= 1) &&
     brIdle.echoedAfterPoll === brIdle.echoedAtConnect &&
     brIdle.changeLines === 0,
   `GET_VBATT lines ${brIdle.echoedAtConnect} → ${brIdle.echoedAfterPoll}, "battery now" lines ${brIdle.changeLines}`,
@@ -9018,15 +9281,26 @@ const freshMockPage = async () => {
   await goto(`${BASE}?mock=1`);
 };
 
+/* Where the calibration read happens differs by engine. The web SDK's
+   connect resolves first and the page's connect sequence reads the dump, so
+   the link is up ("connected") and the page's read is what stops. host-core
+   reads the dump inside its handshake (DEV-1602), so the link is still
+   "connecting" and the page has no calibration read of its own to stop. What
+   both must do is the same: end disconnected, with no error toast, the
+   sequence stopping once. */
+const CAL_READ_AT =
+  ENGINE === "core"
+    ? { pill: "connecting via mock…", calStopped: 0 }
+    : { pill: "connected via mock", calStopped: 1 };
 await freshMockPage();
 const discCal = await evaluate(holdAndEnd(0x9a, "$('btnDisconnect').click();"));
 check(
   "Disconnect while the connect sequence reads the calibration raises no error toast",
   discCal.reached &&
-    discCal.pillAtEnd === "connected via mock" &&
+    discCal.pillAtEnd === CAL_READ_AT.pill &&
     discCal.pill === "disconnected" &&
     discCal.errToasts.length === 0 &&
-    discCal.calStopped === 1,
+    discCal.calStopped === CAL_READ_AT.calStopped,
   JSON.stringify(discCal),
 );
 check(
@@ -9071,7 +9345,7 @@ check(
     dropCal.pill === "disconnected" &&
     dropCal.errToasts.length === 1 &&
     /The sensor disconnected/.test(dropCal.errToasts[0]) &&
-    dropCal.calStopped === 1,
+    dropCal.calStopped === CAL_READ_AT.calStopped,
   JSON.stringify(dropCal.errToasts),
 );
 
@@ -9508,8 +9782,12 @@ check(
 
 const failed = results.filter((r) => !r.pass);
 console.log(
-  `\n${results.length - failed.length}/${results.length} checks passed`,
+  `\n${results.length - failed.length}/${results.length} checks passed on the ${ENGINE} engine`,
 );
+if (skipped.length) {
+  console.log(`${skipped.length} skipped, by design on this engine:`);
+  for (const s of skipped) console.log(`  - ${s.name}\n      ${s.why}`);
+}
 if (failed.length)
   console.log("FAILED:", failed.map((f) => f.name).join(" | "));
 

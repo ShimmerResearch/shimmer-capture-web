@@ -908,6 +908,23 @@ export class HostCoreShimmerClient {
     return m.bytes.slice();
   }
 
+  /**
+   * What a configuration write does on this engine, for the Apply plan's
+   * first step (buildApplyPlan, DEV-1647). The library writes the pages that
+   * changed and reads the configuration and the calibration dump back, as
+   * the Java driver's writeConfigBytes does. `live: false` because no live
+   * setters follow: the firmware puts a SET_INFOMEM into the same running
+   * configuration SET_SENSORS, SET_SAMPLING_RATE and the range setters write
+   * (ShimConfig_storedConfigSet, log-and-stream-common shimmer_bt_uart.c).
+   */
+  get configurationWrite() {
+    return {
+      label:
+        "Write the configuration pages that changed, then read the configuration, calibration dump and channel list back",
+      live: false,
+    };
+  }
+
   async writeInfoMemBytes(bytes) {
     this._handshakeCopiesStale();
     const r = await this.session.writeConfiguration(bytes);

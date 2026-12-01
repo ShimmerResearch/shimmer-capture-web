@@ -591,11 +591,15 @@
         <span class="pill" id="sdkPill" title="Vendored shimmer-web-sdk build"
           >SDK …</span
         >
-        <span
+        <!-- DEV-1647: the engine, and on host-core its version, ABI and
+             commit. A link to this page on the other engine; the title, text
+             and href come from the engine block in the script. -->
+        <a
           class="pill"
           id="enginePill"
-          title="The engine behind the page. ?engine=core runs it on shimmer-host-core (DEV-1602)"
-          >engine …</span
+          href="./"
+          title="The engine behind the page"
+          >engine …</a
         >
         <!-- Glyph, aria-label and tooltip all come from initThemeToggle, so
              the two apps say the same thing in the same words. -->
@@ -1441,9 +1445,16 @@
                breaking the page's import. */
       import * as sdk from "./vendor/shimmer-web-sdk.esm.js";
       /* DEV-1602: ?engine=core puts shimmer-host-core's library under this page
-               in place of the web SDK's client. The library itself is loaded on
+               in place of the web SDK's client; DEFAULT_ENGINE (DEV-1647) says
+               which a page with no choice gets. The library itself is loaded on
                demand (load.js), so a page on the web SDK never fetches it. */
-      import { engineFromUrl, loadHostCore } from "./common/host-core/load.js";
+      import {
+        DEFAULT_ENGINE,
+        chooseEngine,
+        hostCoreVersion,
+        loadHostCore,
+        urlForEngine,
+      } from "./common/host-core/load.js";
       import {
         HostCoreShimmerClient,
         hostCoreGaps,
@@ -1655,43 +1666,119 @@
         : "SDK (unknown build)";
 
       // =====================================================================
-      // The engine (DEV-1602)
+      // The engine (DEV-1602, DEV-1647)
       // =====================================================================
 
       /**
-       * The engine behind the Bluetooth links: the web SDK's Shimmer3RClient,
-       * or, with ?engine=core, shimmer-host-core's library through
-       * `HostCoreShimmerClient`, and the USB-C / dock link through
-       * `HostCoreDockClient`.
+       * The engine behind every link: the web SDK's Shimmer3RClient and
+       * WiredShimmerClient, or shimmer-host-core's library, through
+       * `HostCoreShimmerClient` for the Bluetooth links and the mock and
+       * `HostCoreDockClient` for USB-C / the dock. `DEFAULT_ENGINE` says
+       * which a page opened with no choice gets; ?engine= overrides it.
        *
        * A library that will not load leaves the page on the web SDK, saying
        * so, rather than leaving it with no engine at all.
        */
-      let engine = engineFromUrl();
+      const engineChoice = chooseEngine();
+      let engine = engineChoice.engine;
       let hostCore = null;
+      let hostCoreInfo = null;
+      let hostCoreFailure = null;
+      if (engineChoice.ignored !== null) {
+        log.warn(
+          `engine: "${engineChoice.ignored}" names no engine (core or sdk), so it was ignored`,
+        );
+      }
       if (engine === "core") {
         try {
           hostCore = await loadHostCore();
+          hostCoreInfo = hostCoreVersion(hostCore);
           log.log(
-            `engine: shimmer-host-core (${hostCore.source?.commit ?? "unknown commit"}), ` +
-              `${(hostCore.wasmBytes / 1024).toFixed(0)} KiB of WebAssembly loaded in ${hostCore.loadMs.toFixed(0)} ms`,
+            `engine: ${hostCoreInfo.detail}; loaded in ${hostCore.loadMs.toFixed(0)} ms` +
+              (engineChoice.from === "default"
+                ? " (the default engine; ?engine=sdk runs the web SDK)"
+                : ""),
           );
         } catch (err) {
           engine = "sdk";
+          hostCoreFailure = err?.message ?? String(err);
           log.error(
-            `engine: shimmer-host-core did not load, so the page runs on the web SDK — ${err?.message ?? err}`,
+            `engine: shimmer-host-core did not load, so the page runs on the web SDK — ${hostCoreFailure}`,
           );
         }
+      } else {
+        const why = {
+          url: "by ?engine=sdk",
+          stored: "by this browser's standing choice",
+          default: "the default engine; ?engine=core runs shimmer-host-core",
+        }[engineChoice.from];
+        log.log(
+          `engine: the web SDK's own protocol code (${why})` +
+            (DEFAULT_ENGINE === "core" && engineChoice.from !== "default"
+              ? "; the default is shimmer-host-core"
+              : ""),
+        );
       }
       const meter = createEngineMeter(
         engine === "core" ? "host-core" : "web SDK",
       );
-      $("enginePill").textContent =
-        engine === "core"
-          ? `engine host-core${hostCore?.source?.commit ? ` ${String(hostCore.source.commit).slice(0, 7)}` : ""}`
-          : "engine web SDK";
-      if (engine === "core") $("enginePill").classList.add("good");
+      {
+        /* The engine pill: which engine, and on host-core which build. A link
+           to this page on the other engine, or after a failed load, to this
+           page again to retry host-core. */
+        const pill = $("enginePill");
+        const target = hostCoreFailure
+          ? "core"
+          : engine === "core"
+            ? "sdk"
+            : "core";
+        pill.href = urlForEngine(target);
+        if (engine === "core") {
+          pill.textContent = hostCoreInfo.label;
+          pill.title =
+            `Engine: ${hostCoreInfo.detail}. ` +
+            `The web SDK (the SDK pill) still supplies the Bluetooth and serial links, the configuration schema and the recorder. ` +
+            `Click to run this page on the web SDK's engine instead.`;
+        } else if (hostCoreFailure) {
+          pill.textContent = "engine web SDK · host-core failed";
+          pill.classList.add("warn");
+          pill.title =
+            `shimmer-host-core did not load (${hostCoreFailure}), so the web SDK's engine runs every link. ` +
+            `Click to try host-core again.`;
+        } else {
+          pill.textContent = "engine web SDK";
+          pill.title =
+            `The web SDK's own protocol code runs every link. ` +
+            `Click to run this page on shimmer-host-core${DEFAULT_ENGINE === "core" ? ", the default engine" : ""}.`;
+        }
+        /* Switching reloads the page, which drops a link and any recording
+           in progress: ask first if there is one. */
+        pill.addEventListener("click", (e) => {
+          /* `client` and `recorder` are declared further down this module, so
+             a click while it is still starting up finds neither. */
+          const now = (f) => {
+            try {
+              return f();
+            } catch {
+              return null;
+            }
+          };
+          const busy = [
+            now(() => client) ? "closes the link to the sensor" : null,
+            now(() => recorder.active) ? "stops the recording" : null,
+          ].filter(Boolean);
+          if (
+            busy.length &&
+            !window.confirm(
+              `Switching the engine reloads the page, which ${busy.join(" and ")}. Switch?`,
+            )
+          ) {
+            e.preventDefault();
+          }
+        });
+      }
       window.__engine = engine;
+      window.__hostCoreVersion = hostCoreInfo;
       window.__hostCoreGaps = hostCoreGaps;
       /* For a harness driving the page over CDP (common/dev/engine-hil.mjs):
                the live client, on either engine. Defined once `client` exists,
