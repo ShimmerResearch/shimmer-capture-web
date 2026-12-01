@@ -326,6 +326,12 @@ const EXPECTED_DEFAULT = "sdk";
     try {
       out.none = m.chooseEngine('?mock=1');
       out.bogusNone = m.chooseEngine('?engine=bogus');
+      /* The engine in the parameter's key, as people type it. */
+      out.keyed = [m.chooseEngine('?engine-core'), m.chooseEngine('?mock=1&engine-sdk'),
+                   m.chooseEngine('?engine_host-core')];
+      out.keyedBogus = m.chooseEngine('?engine-bogus');
+      out.keyedToCore = m.urlForEngine('core', 'http://h/?engine-sdk&mock=1');
+      out.keyedToDefault = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?engine-${notDefault}&mock=1&engine=${notDefault}');
       out.toDefault = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?engine=${notDefault}&mock=1');
       out.toOther = m.urlForEngine('${notDefault}', 'http://h/?mock=1');
       localStorage.setItem(key, '${notDefault}');
@@ -362,6 +368,96 @@ const EXPECTED_DEFAULT = "sdk";
         EXPECTED_DEFAULT,
     JSON.stringify([rules.toDefault, rules.toOther, rules.defaultOverStored]),
   );
+  /* ?engine-core and ?engine-sdk, the spelling people reach for: both pick
+     the engine, and a switch link replaces them rather than leaving one
+     behind (it used to give ?engine-sdk=&engine=core). */
+  check(
+    "?engine-core and ?engine-sdk pick the engine too, and a switch link drops them",
+    rules.keyed[0].engine === "core" &&
+      rules.keyed[0].param === "engine-core" &&
+      rules.keyed[1].engine === "sdk" &&
+      rules.keyed[2].engine === "core" &&
+      rules.keyed.every((c) => c.from === "url") &&
+      rules.keyedBogus.from === "default" &&
+      rules.keyedBogus.ignored === "engine-bogus" &&
+      rules.keyedToCore === "http://h/?mock=1&engine=core" &&
+      rules.keyedToDefault === "http://h/?mock=1",
+    JSON.stringify([
+      rules.keyed,
+      rules.keyedBogus,
+      rules.keyedToCore,
+      rules.keyedToDefault,
+    ]),
+  );
+}
+
+/* Where host-core's build isn't on the server, as on the published page
+   until shimmer-host-core is public (DEV-1647). A script that runs before
+   the page answers 404 for vendor/logandstream/, so this holds wherever the
+   pass runs, CI included, and no real 404 reaches the console check. */
+{
+  const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const real = window.fetch;
+      window.fetch = function (input, init) {
+        const url = String(input && input.url ? input.url : input);
+        if (url.includes('/vendor/logandstream/'))
+          return Promise.resolve(new Response(null, { status: 404 }));
+        return real.apply(this, arguments);
+      };
+    })();`,
+  });
+  try {
+    await goto(`${BASE}?mock=1&engine-core`);
+    const missing = await evaluate(`
+      const p = document.getElementById('enginePill');
+      return { engine: window.__engine, text: p.textContent.trim(),
+        warn: p.classList.contains('warn'), href: p.getAttribute('href'),
+        title: p.title,
+        said: [...document.querySelectorAll('#log .log-line')].some(l =>
+          /shimmer-host-core isn't available here/.test(l.textContent)),
+        failed: [...document.querySelectorAll('#log .log-line')].some(l =>
+          /did not load/.test(l.textContent)) };
+    `);
+    /* The pill links to the address without ?engine-core. With host-core as
+       this browser's standing choice (a core pass), that address must name
+       the web SDK, or it would ask for host-core again. */
+    const back = new URL(missing.href, BASE).searchParams;
+    check(
+      "?engine-core where host-core's build isn't on the server: the web SDK runs, and the pill and log say it isn't here, not that it failed",
+      missing.engine === "sdk" &&
+        missing.text === "engine web SDK · no host-core here" &&
+        missing.warn &&
+        missing.said &&
+        !missing.failed &&
+        !back.has("engine-core") &&
+        back.get("engine") === (ENGINE === "core" ? "sdk" : null),
+      JSON.stringify(missing),
+    );
+
+    /* On the web SDK, the pill asks the server before going to host-core,
+       and stays put with a toast when the build isn't there. */
+    await goto(`${BASE}?mock=1&engine=sdk`);
+    const asked = await evaluate(`
+      const before = location.href;
+      document.getElementById('enginePill').click();
+      for (let i = 0; i < 40 && !document.querySelector('.toast'); i++)
+        await new Promise(r => setTimeout(r, 50));
+      await new Promise(r => setTimeout(r, 300));
+      return { stayed: location.href === before, engine: window.__engine,
+        toasts: [...document.querySelectorAll('.toast')].map(t => t.textContent) };
+    `);
+    check(
+      "the pill checks for host-core's build before switching, and stays on the web SDK with a toast when it isn't there",
+      asked.stayed &&
+        asked.engine === "sdk" &&
+        asked.toasts.some((t) => /isn't available here/.test(t)),
+      JSON.stringify(asked),
+    );
+  } finally {
+    await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  }
+  await goto(`${BASE}?mock=1`);
 }
 check(
   "mock button offered under ?mock=1",

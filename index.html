@@ -1451,6 +1451,7 @@
       import {
         DEFAULT_ENGINE,
         chooseEngine,
+        hostCoreAvailable,
         hostCoreVersion,
         loadHostCore,
         urlForEngine,
@@ -1684,6 +1685,18 @@
       let hostCore = null;
       let hostCoreInfo = null;
       let hostCoreFailure = null;
+      /* The build isn't on this server at all (HostCoreMissingError), as on
+         the published page until shimmer-host-core is public: told apart from
+         a build that failed, which is a fault. */
+      let hostCoreMissing = false;
+      /* Where the build comes from here, for the messages that say it's
+         missing: a local server has it once it is synced. */
+      const localServer = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(
+        location.hostname,
+      );
+      const missingWhy = localServer
+        ? "its build isn't in vendor/logandstream/ (run sync-host-core.ps1)"
+        : "this page doesn't carry its build until shimmer-host-core is public";
       if (engineChoice.ignored !== null) {
         log.warn(
           `engine: "${engineChoice.ignored}" names no engine (core or sdk), so it was ignored`,
@@ -1701,14 +1714,21 @@
           );
         } catch (err) {
           engine = "sdk";
+          hostCoreMissing = err?.name === "HostCoreMissingError";
           hostCoreFailure = err?.message ?? String(err);
-          log.error(
-            `engine: shimmer-host-core did not load, so the page runs on the web SDK — ${hostCoreFailure}`,
-          );
+          if (hostCoreMissing) {
+            log.warn(
+              `engine: shimmer-host-core isn't available here, so the page runs on the web SDK: ${missingWhy}`,
+            );
+          } else {
+            log.error(
+              `engine: shimmer-host-core did not load, so the page runs on the web SDK — ${hostCoreFailure}`,
+            );
+          }
         }
       } else {
         const why = {
-          url: "by ?engine=sdk",
+          url: `by ?${engineChoice.param}`,
           stored: "by this browser's standing choice",
           default: "the default engine; ?engine=core runs shimmer-host-core",
         }[engineChoice.from];
@@ -1724,14 +1744,17 @@
       );
       {
         /* The engine pill: which engine, and on host-core which build. A link
-           to this page on the other engine, or after a failed load, to this
-           page again to retry host-core. */
+           to this page on the other engine; after a failed load, to this page
+           again to retry host-core; when the build isn't here, to this page
+           without the engine parameter. */
         const pill = $("enginePill");
-        const target = hostCoreFailure
-          ? "core"
-          : engine === "core"
-            ? "sdk"
-            : "core";
+        const target = hostCoreMissing
+          ? "sdk"
+          : hostCoreFailure
+            ? "core"
+            : engine === "core"
+              ? "sdk"
+              : "core";
         pill.href = urlForEngine(target);
         if (engine === "core") {
           pill.textContent = hostCoreInfo.label;
@@ -1739,6 +1762,12 @@
             `Engine: ${hostCoreInfo.detail}. ` +
             `The web SDK (the SDK pill) still supplies the Bluetooth and serial links, the configuration schema and the recorder. ` +
             `Click to run this page on the web SDK's engine instead.`;
+        } else if (hostCoreMissing) {
+          pill.textContent = "engine web SDK · no host-core here";
+          pill.classList.add("warn");
+          pill.title =
+            `The address asks for shimmer-host-core, but it isn't available here, so the web SDK's engine runs every link: ${missingWhy}. ` +
+            `Click to drop the engine from the address.`;
         } else if (hostCoreFailure) {
           pill.textContent = "engine web SDK · host-core failed";
           pill.classList.add("warn");
@@ -1749,11 +1778,18 @@
           pill.textContent = "engine web SDK";
           pill.title =
             `The web SDK's own protocol code runs every link. ` +
-            `Click to run this page on shimmer-host-core${DEFAULT_ENGINE === "core" ? ", the default engine" : ""}.`;
+            `Click to run this page on shimmer-host-core${DEFAULT_ENGINE === "core" ? ", the default engine" : ""}, where its build is available.`;
         }
         /* Switching reloads the page, which drops a link and any recording
-           in progress: ask first if there is one. */
-        pill.addEventListener("click", (e) => {
+           in progress: ask first if there is one. And before going to
+           host-core, ask the server whether it has the build: on the
+           published page it doesn't yet, and a reload that can only fall
+           back would throw the link away for nothing. */
+        pill.addEventListener("click", async (e) => {
+          /* Going to host-core waits on the server's answer, so the link's
+             own navigation is held and made below. */
+          const toCore = target === "core";
+          if (toCore) e.preventDefault();
           /* `client` and `recorder` are declared further down this module, so
              a click while it is still starting up finds neither. */
           const now = (f) => {
@@ -1774,7 +1810,20 @@
             )
           ) {
             e.preventDefault();
+            return;
           }
+          if (!toCore) return;
+          if (!(await hostCoreAvailable())) {
+            log.warn(
+              `engine: shimmer-host-core isn't available here, so the page stays on the web SDK: ${missingWhy}`,
+            );
+            showToast(
+              `shimmer-host-core isn't available here, so the page stays on the web SDK: ${missingWhy}.`,
+              "warn",
+            );
+            return;
+          }
+          location.assign(pill.href);
         });
       }
       window.__engine = engine;

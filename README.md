@@ -59,9 +59,15 @@ CSV recorder.
   after the commit means it was built with uncommitted changes). The log
   repeats it at startup, with the branch and when it was synced.
 - Click the engine pill to switch, which reloads the page (and so closes any
-  link). `?engine=sdk` and `?engine=core` choose in the URL.
-- If host-core won't load, the page runs on the web SDK, marks the pill and
-  says why in the log.
+  link). `?engine=sdk` and `?engine=core` choose in the URL, and so do
+  `?engine-sdk` and `?engine-core`.
+- Before switching to host-core the pill asks the server for its build. Where
+  there is none, as on the published page for now, it says so and stays on the
+  web SDK.
+- Opened with `?engine=core` where there is no build, the page runs on the web
+  SDK and the pill reads `engine web SDK · no host-core here`. If the build is
+  there but won't load, the pill reads `host-core failed`. Either way the log
+  says why.
 
 ## Where this came from
 

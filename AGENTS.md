@@ -75,8 +75,12 @@ Where the engines differ by design, the library's behaviour is not a gap:
 that fell back to the web SDK must not pass as host-core. CI runs `sdk` only until
 `vendor/logandstream/` is committed.
 
-- `?engine=core` or `?engine=sdk` picks one for one load;
-  `localStorage["shimmerCapture.engine"]` makes the choice standing, for a harness
+- `?engine=core` or `?engine=sdk` (or `?engine-core`, `?engine-sdk`) picks one for
+  one load. `hostCoreAvailable()` asks the server for the build with one HEAD
+  request; a 404 is `HostCoreMissingError` ("no host-core here"), told apart from a
+  build that fails to load. `verify.mjs` tests the missing case with a stubbed
+  fetch, so it runs in CI without the build.
+- `localStorage["shimmerCapture.engine"]` makes the choice standing, for a harness
   that builds its own URLs. The URL wins, then the standing choice, then
   `DEFAULT_ENGINE`, and the header pill always says which engine runs.
 - `common/engine-meter.js` times each engine's share of the main thread the same way
