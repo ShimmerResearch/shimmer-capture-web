@@ -5,12 +5,13 @@
  * TypeScript binding over the core built as WebAssembly, DEV-1602) and the
  * vendored shimmer-web-sdk's own protocol code. `DEFAULT_ENGINE` says which
  * one a page opened with no choice gets (DEV-1647); `?engine=sdk` or
- * `?engine=core` overrides it.
+ * `?engine=core` overrides it, and so does `?engine-sdk` or `?engine-core`.
  *
  * The library is loaded on demand, so a page on the web SDK never fetches it.
  * Its build lives in `vendor/logandstream/`, which `sync-host-core.ps1` fills
  * from a shimmer-host-core checkout. A library that won't load leaves the page
- * on the web SDK, saying so.
+ * on the web SDK, saying so, and a build that isn't on the server at all
+ * (`HostCoreMissingError`) is told apart from one that failed.
  */
 
 const VENDOR = new URL("../../vendor/logandstream/", import.meta.url);
@@ -38,19 +39,48 @@ function parseEngine(v) {
   return null;
 }
 
+/** A parameter that names an engine in its key, as people type it:
+ * `?engine-core`, `?engine-sdk` (or with `_`). */
+const ENGINE_KEY = /^engine[-_](.+)$/i;
+
+/**
+ * The engine the URL asks for, and the parameter as written, or null when it
+ * asks for none. `?engine=core` first, then a key that names one
+ * (`?engine-core`), so either spelling works.
+ */
+function engineInUrl(search) {
+  const params = new URLSearchParams(search);
+  const value = params.get("engine");
+  if (value !== null) {
+    return { engine: parseEngine(value), param: `engine=${value}`, raw: value };
+  }
+  for (const key of params.keys()) {
+    const m = ENGINE_KEY.exec(key);
+    if (m) return { engine: parseEngine(m[1]), param: key, raw: key };
+  }
+  return null;
+}
+
 /**
  * The engine to run, and where the choice came from.
  *
- * The URL's `engine` wins, then the standing choice in localStorage, then
- * `DEFAULT_ENGINE`. A value that names no engine is ignored, and reported as
- * `ignored` so the page can say so.
+ * The URL wins (`?engine=core` or `?engine-core`), then the standing choice
+ * in localStorage, then `DEFAULT_ENGINE`. A value that names no engine is
+ * ignored, and reported as `ignored` so the page can say so. `param` is the
+ * URL's parameter as written, when the URL decided.
  *
- * @returns {{engine: "core"|"sdk", from: "url"|"stored"|"default", ignored: string|null}}
+ * @returns {{engine: "core"|"sdk", from: "url"|"stored"|"default", ignored: string|null, param: string|null}}
  */
 export function chooseEngine(search = globalThis.location?.search ?? "") {
-  const raw = new URLSearchParams(search).get("engine");
-  const fromUrl = parseEngine(raw);
-  if (fromUrl) return { engine: fromUrl, from: "url", ignored: null };
+  const asked = engineInUrl(search);
+  if (asked?.engine) {
+    return {
+      engine: asked.engine,
+      from: "url",
+      ignored: null,
+      param: asked.param,
+    };
+  }
   let stored = null;
   try {
     stored = globalThis.localStorage?.getItem(ENGINE_STORAGE_KEY) ?? null;
@@ -58,10 +88,15 @@ export function chooseEngine(search = globalThis.location?.search ?? "") {
     stored = null;
   }
   const fromStore = parseEngine(stored);
-  const ignored =
-    raw !== null ? raw : stored !== null && !fromStore ? stored : null;
-  if (fromStore) return { engine: fromStore, from: "stored", ignored };
-  return { engine: DEFAULT_ENGINE, from: "default", ignored };
+  const ignored = asked
+    ? asked.raw
+    : stored !== null && !fromStore
+      ? stored
+      : null;
+  if (fromStore) {
+    return { engine: fromStore, from: "stored", ignored, param: null };
+  }
+  return { engine: DEFAULT_ENGINE, from: "default", ignored, param: null };
 }
 
 /** "core" or "sdk": `chooseEngine()`'s engine alone. */
@@ -71,12 +106,17 @@ export function engineFromUrl(search = globalThis.location?.search ?? "") {
 
 /**
  * This page's URL with the engine set to `engine`, everything else kept.
- * Where the URL needn't name it (the default, with no standing choice saying
- * otherwise) it leaves `engine` out, so the URL stays as a first visit's.
+ * Every engine parameter goes first, either spelling, so none is left behind
+ * to contradict the new one. Where the URL needn't name it (the default, with
+ * no standing choice saying otherwise) it leaves `engine` out, so the URL
+ * stays as a first visit's.
  */
 export function urlForEngine(engine, href = globalThis.location?.href ?? "") {
   const url = new URL(href);
   url.searchParams.delete("engine");
+  for (const key of [...url.searchParams.keys()]) {
+    if (ENGINE_KEY.test(key)) url.searchParams.delete(key);
+  }
   if (chooseEngine(url.search).engine !== engine) {
     url.searchParams.set("engine", engine);
   }
@@ -146,16 +186,55 @@ export function hostCoreVersion(hostCore) {
   };
 }
 
+/**
+ * The library's build isn't on this server: `vendor/logandstream/` answers
+ * 404. Not a fault in the library. The published page doesn't carry the build
+ * until shimmer-host-core is public, and a local checkout has it only after
+ * `sync-host-core.ps1`.
+ */
+export class HostCoreMissingError extends Error {
+  constructor() {
+    super(
+      "shimmer-host-core's build isn't on this server (vendor/logandstream/)",
+    );
+    this.name = "HostCoreMissingError";
+  }
+}
+
+let present = null;
+
+/**
+ * Whether this server has the library's build: one HEAD request for its
+ * entry module, made once. False only on a 404; any other answer, or none,
+ * leaves the import to say what's wrong.
+ *
+ * @returns {Promise<boolean>}
+ */
+export function hostCoreAvailable() {
+  present ??= fetch(new URL("index.js", VENDOR), {
+    method: "HEAD",
+    cache: "no-store",
+  }).then(
+    (res) => res.status !== 404,
+    () => true,
+  );
+  return present;
+}
+
 let loading = null;
 
 /**
  * shimmer-host-core's library and its binding's classes, loaded once.
+ * Rejects with `HostCoreMissingError` when the build isn't on this server.
  *
  * @returns {Promise<{lib: object, api: object, web: object, source: object|null, loadMs: number, wasmBytes: number}>}
  */
 export function loadHostCore() {
   loading ??= (async () => {
     const t0 = performance.now();
+    /* Asked first, so a missing build is told apart from a broken one,
+       and the three imports below aren't three failed requests. */
+    if (!(await hostCoreAvailable())) throw new HostCoreMissingError();
     /* `web` is the binding's browser links: the Bluetooth module update runs
        over its BleLink's update channel (client.js). */
     const [api, wasm, web] = await Promise.all([
