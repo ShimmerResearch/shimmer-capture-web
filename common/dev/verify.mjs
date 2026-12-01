@@ -6406,22 +6406,31 @@ check(
   "connect a sensor with no board id",
   (await evaluate(CONNECT)) === "connected via mock",
 );
-const ungated = await evaluate(`${RULES}
+const blankBoard = await evaluate(`${RULES}
   return { disabled: [...document.querySelectorAll('[data-sensor-bit]')]
-    .filter(b => b.disabled).map(b => b.dataset.sensorKey),
+    .filter(b => b.disabled).map(b => b.dataset.sensorKey).sort(),
     exgMode: document.getElementById('exgMode').disabled };
 `);
 check(
-  "an unknown board gates nothing on the board's account",
-  /* A blank id page is a real state — an unprovisioned board — and refusing
-     every sensor on one would make the page useless exactly where it is most
-     needed. The bridge amplifier stays refused, because that is the
-     GENERATION saying so: no Shimmer3R packer emits a bridge channel, whatever
-     board is fitted. */
-  ungated.disabled.length === 1 &&
-    ungated.disabled[0] === "SENSOR_BRIDGE_AMP" &&
-    ungated.exgMode === false,
-  `disabled: ${ungated.disabled.join(", ") || "none"}`,
+  "a blank board carries no board sensor: GSR, ExG, the bridge and the internal ADCs are refused",
+  /* As Consensys has it (DEV-1637): the Java driver's board is then UNKNOWN,
+     which matches no sensor's list of compatible boards, so
+     sensorMapCheckandCorrectHwDependencies turns all of them off, and
+     shimmer-host-core does the same. The internal ADC lines are refused here,
+     not only warned about: their usual warning is for a real board the table
+     does not list, which a blank page is not. Exactly these and no more, so a
+     rule that started refusing an on-board sensor shows up too. */
+  blankBoard.disabled.join(",") ===
+    [
+      "SENSOR_BRIDGE_AMP",
+      "SENSOR_GSR",
+      "SENSOR_INT_A0",
+      "SENSOR_INT_A1",
+      "SENSOR_INT_A2",
+      "SENSOR_INT_A3",
+    ].join(",") && blankBoard.exgMode === true,
+  `disabled: ${blankBoard.disabled.join(", ") || "none"}; ` +
+    `exgMode disabled=${blankBoard.exgMode}`,
 );
 
 // ===========================================================================
@@ -6771,6 +6780,50 @@ check(
     wrap.deviceMs > 0,
   `sensor ${new Date(wrap.unixMs).toISOString()}, ` +
     `${((wrap.unixMs - wrap.hostMs) / 1000).toFixed(1)} s ahead of this host`,
+);
+
+// ---- a clock never set places nothing (DEV-1646)
+await goto(`${BASE}?mock=1&rwcSet=0`);
+check(
+  "connect a sensor whose clock was never set",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const unsetClock = await evaluate(`
+  const client = window.mockClient;
+  let frame = null;
+  document.querySelector('.tabs [data-tab="tabStream"]').click();
+  document.getElementById('btnStreamStart').click();
+  /* Wrapped once the page's own handler is in place, as above. */
+  for (let i = 0; i < 100 && !client.onStreamFrame; i++)
+    await new Promise(r => setTimeout(r, 50));
+  const prev = client.onStreamFrame;
+  client.onStreamFrame = (f) => { frame = f; prev?.call(client, f); };
+  await new Promise(r => setTimeout(r, 2000));
+  const oc = frame;
+  return { hostMs: Date.now(),
+    sensorMs: window.mockTransport.rtc?.deviceNowMs?.() ?? null,
+    timeline: client.timelineState ?? null,
+    unixMs: oc?.get('Timestamp_Unix', 'cal')?.value ?? null };
+`);
+check(
+  "its stream is placed on this host's clock, not on the sensor's",
+  /* The status says the clock was never set (status byte 0 bit 2), and such a
+     clock counts from the last reset, so it reads 1970. The web SDK takes the
+     rule from shimmer-host-core: a clock never set anchors nothing, exact or
+     estimated. */
+  unsetClock.timeline?.source === "host",
+  JSON.stringify(unsetClock.timeline),
+);
+check(
+  "and the wall clock it produces is today's, although the sensor's reads 1970",
+  /* Both halves: the sensor's own clock has to be the 1970 one, or a stream
+     placed by it would also land on today and this would prove nothing. */
+  unsetClock.sensorMs !== null &&
+    unsetClock.sensorMs < 86400000 &&
+    Math.abs(unsetClock.unixMs - unsetClock.hostMs) < 2000,
+  `stream ${new Date(unsetClock.unixMs).toISOString()} vs host ` +
+    `${new Date(unsetClock.hostMs).toISOString()}; sensor clock ` +
+    `${unsetClock.sensorMs === null ? "unread" : new Date(unsetClock.sensorMs).toISOString()}`,
 );
 
 // ===========================================================================

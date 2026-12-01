@@ -1231,10 +1231,20 @@ export function createMockShimmer3RTransport(opts = {}) {
      have stopped (DEV-1539). Off by default: released firmware up to v1.01.027
      applies a set at once, mid-session or not. */
   const rtcDeferSetWhileSensing = !!rtcOpts.deferSetWhileSensing;
+  /* `set: false` is a sensor whose clock no host has set since it last lost
+     power: the status says so (status byte 0 bit 2 clear), and the clock
+     counts from the reset, so it reads 1970 plus the time since. Two bench
+     Shimmer3s were found that way (DEV-1646). Otherwise the clock starts on
+     this host's time and the status says it was set, because a clock that
+     reads the real time was set by something. */
+  const rtcNeverSet = rtcOpts.set === false;
   const rtc = {
-    devMsAtSet:
-      Date.now() +
-      (rtcClockBase === "local" ? -new Date().getTimezoneOffset() * 60000 : 0),
+    devMsAtSet: rtcNeverSet
+      ? 0
+      : Date.now() +
+        (rtcClockBase === "local"
+          ? -new Date().getTimezoneOffset() * 60000
+          : 0),
     setAtHostMs: Date.now(),
     /** A held set, as time sent minus the clock on arrival; null when none. */
     deferredOffsetMs: null,
@@ -1268,8 +1278,8 @@ export function createMockShimmer3RTransport(opts = {}) {
     /* Until this time (Date.now()), a status still says sensing after a stop
        command closed the log: `transport.status.stopTail`. 0 when not. */
     sensingUntil: 0,
-    /** The clock has been set since the sensor last lost power. */
-    rwcSet: false,
+    /** The clock has been set since the sensor last lost power (`rtc.set`). */
+    rwcSet: !rtcNeverSet,
     /** The red LED, as TOGGLE_LED leaves it. */
     redLedOn: false,
     /** The USB rail — the Shimmer3R's second status byte. */

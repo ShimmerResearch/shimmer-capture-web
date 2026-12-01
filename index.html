@@ -7949,6 +7949,8 @@
        *                        a tool using the other convention reads
        *   ?mock=1&rwcDefer=1   firmware that holds a clock set made while it
        *                        streams or logs until both stop (DEV-1539)
+       *   ?mock=1&rwcSet=0     a clock never set since the sensor lost power:
+       *                        the status says so and it reads 1970 (DEV-1646)
        *   ?mock=1&events=1     firmware with the event channel (DEV-971)
        *   ?mock=1&audio=1      firmware that records audio (DEV-99): byte 233,
        *                        the audio status command and audio/ files on
@@ -7991,6 +7993,11 @@
                    the mock applies a set at once, as released firmware up to
                    v1.01.027 does. */
           deferSetWhileSensing: params.get("rwcDefer") === "1",
+          /* `rwcSet=0` is a sensor whose clock was never set since it lost
+                   power: the status says so, and the clock reads 1970 plus the
+                   time since the reset. The SDK then places a stream on this
+                   host's clock instead (DEV-1646). */
+          set: params.get("rwcSet") !== "0",
         };
         /* `srBoard=48-3-0` sets the board's SR identity, `srBoard=none` leaves
                  its id page erased. `btVersion=` (empty) models the module never

@@ -327,8 +327,10 @@ in its tooltip: GSR wants a GSR+ board, ExG an ECG/EMG board, and the bridge
 amplifier an SR8 or SR49 **on a Shimmer3** — the Shimmer3R firmware has no
 bridge-amplifier channel at all. The internal ADC lines only warn rather than
 refuse, because the desktop driver's board lists for them are
-revision-specific and name boards this page's table does not carry. A board that
-will not say what it is gates nothing. And a box that is already ticked is never
+revision-specific and name boards this page's table does not carry. A board
+whose ID page is blank or unreadable is taken to carry none of them: GSR, ExG,
+the bridge amplifier and the internal ADC lines are all refused, as Consensys
+does. And a box that is already ticked is never
 disabled, whatever the board says: a configuration read off a device can contain
 anything, and you have to be able to untick it.
 
@@ -991,6 +993,7 @@ one is a useful thing to be able to see.
 | `&soundlevel=1`    | With `&audio=1`, firmware with the sound-level channel: byte 233 bit 4 survives a write, and while it is set the stream carries channel 0x38, no level for 256 ms. Without it the sensor clears the bit, as older firmware does.   |
 | `&rtcWrapIn=<s>`   | Put the sensor's clock this many seconds short of the point where the 24-bit stream counter rolls over, so a short stream crosses a wrap. It moves the clock, not the counter, because on a Shimmer3R the two are the same number. |
 | `&rwcDefer=1`      | Firmware that holds a clock set made while it streams or logs until both have stopped, as firmware newer than v1.01.027 does. Without it the mock applies a set at once, as released firmware does.                                |
+| `&rwcSet=0`        | A clock never set since the sensor lost power: the status says so, and it reads 1970 plus the time since the reset. Streams are placed on this host's clock instead (DEV-1646).                                                    |
 | `&debug=1`         | Log every command and reply to the browser console.                                                                                                                                                                                |
 
 While the mock is connected, `mockTransport.writes` in the console is every
