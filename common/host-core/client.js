@@ -418,6 +418,11 @@ export class HostCoreShimmerClient {
     } finally {
       this._inHandshake = false;
     }
+    /* The handshake's status, in case it came before the session passed
+       events on: whether the device's clock was ever set (createTimeline). */
+    if (typeof this.session.status?.rtcSet === "boolean") {
+      this._timeline.setClockSet(this.session.status.rtcSet);
+    }
     this._handshakeMs = performance.now() - t0;
     this._configFresh = true;
     this._batteryFresh = true;
@@ -852,6 +857,9 @@ export class HostCoreShimmerClient {
     }
     // The stream clock waits for the next clock read (createTimeline).
     this._timeline.forget();
+    /* And the clock is set now, whatever the last status said, as the web
+       SDK takes it after a clock set. */
+    this._timeline.setClockSet(true);
   }
 
   async writeRtcFromHostTime(unixMs) {
@@ -1734,6 +1742,13 @@ export class HostCoreShimmerClient {
          temperature then stream raw only), as the web SDK reports it. */
       this._status(`host-core: ${e.message}`);
     } else if (e.type === EventType.STATUS) {
+      /* Every status, the handshake's and the keep-alive reads' included,
+         says whether the device's clock was ever set. A clock never set
+         anchors no stream (frames.js, createTimeline), as in the web SDK and
+         the library's own timeline. */
+      if (typeof e.status?.rtcSet === "boolean") {
+        this._timeline.setClockSet(e.status.rtcSet);
+      }
       /* The page's handler is for news, as the web SDK's is: a status the
          firmware pushed unasked, or a keep-alive read's that changed. Not the
          answer to getStatus, which goes to its own caller. The library reads
