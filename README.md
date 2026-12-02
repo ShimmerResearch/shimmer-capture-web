@@ -628,6 +628,17 @@ pressure, temperature, the ADC lines and the bridge amplifier used to share one
 axis with everything unrecognised, which stops working the moment they are
 millivolts, kilopascals and degrees Celsius at the same time.
 
+### One y-axis, or one for each trace
+
+A panel with more than one trace has a small icon at its top right, and its
+tooltip says what a click does. **Show each signal on its own y-axis** splits
+the panel into a lane per trace, stacked in legend order, each autoscaled on
+an axis of its own, so a small signal is not a flat line beside a large one;
+the panel grows a lane at a time. **Show all signals on one shared y-axis**
+puts them back. A trace hidden from the legend leaves the autoscale, and its
+lane. The choice is remembered per panel in this browser (DEV-1669). The
+Verisense Device Console's plots have the same toggle.
+
 ### The time axis
 
 The x axis reads the **local time of day**. Two things can anchor it:

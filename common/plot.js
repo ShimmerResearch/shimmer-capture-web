@@ -18,6 +18,10 @@
  * The global is read lazily (inside `createStreamPlot`), so this module still
  * imports cleanly on a page that never loads the script.
  *
+ * A panel with more than one trace has a toggle icon at its top right that
+ * draws its traces on one shared y-axis or each on its own, in stacked lanes
+ * (DEV-1669); see `PLOT_LAYOUTS`.
+ *
  *   import { createStreamPlot, groupForField } from "./common/plot.js";
  */
 
@@ -171,6 +175,81 @@ export function padRange(minY, maxY, factor = 0.05, minPad = 0.1) {
   return { minY: minY - pad, maxY: maxY + pad };
 }
 
+/**
+ * A panel's y-axis layout (DEV-1669). `overlay` draws every trace on one
+ * shared y-axis; `split` gives each trace a lane of its own, stacked, each
+ * autoscaled on its own y-axis, so a small signal is not a flat line beside a
+ * large one. The first is the default. A panel with more than one trace
+ * offers the choice from a toggle icon at its top right, and it is remembered
+ * per panel in this browser. Verisense Device Console's plots do the same.
+ */
+export const PLOT_LAYOUTS = Object.freeze(["overlay", "split"]);
+
+/** localStorage key holding `{ [panel id]: layout }`. */
+const LAYOUT_STORAGE_KEY = "shimmerCapture.plotLayout";
+
+/**
+ * The layout toggle's tooltip and accessible name for a panel drawn in
+ * `layout`: what a click does, as the header's theme toggle says.
+ *
+ * @param {string} layout
+ * @returns {string}
+ */
+export function plotLayoutToggleLabel(layout) {
+  return layout === "split"
+    ? "Show all signals on one shared y-axis"
+    : "Show each signal on its own y-axis";
+}
+
+/**
+ * The toggle's icons. Each shows the layout a click gives, as the theme
+ * toggle's glyph shows the theme a click gives: three traces on one axis, or
+ * three traces each on an axis of its own.
+ */
+const LAYOUT_ICONS = Object.freeze({
+  overlay:
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 1.5v13h12.5"/>' +
+    '<path d="M3.5 10.5 6 6l3 3.5L14 3"/><path d="M3.5 12.5 6.5 9l3.5 2.5L14 7"/></svg>',
+  split:
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">' +
+    '<path d="M2 1.5v3M2 6.5v3M2 11.5v3"/><path d="M3.5 4 6 2l3 2.5L14 2"/>' +
+    '<path d="M3.5 9 6 7l3 2.5L14 7"/><path d="M3.5 14 6 12l3 2.5L14 12"/></svg>',
+});
+
+/** Tick labels on a split lane: a lane is too short for the overlay's six. */
+const SPLIT_LANE_TICKS = 3;
+
+/** The y scale a split panel's k-th lane is drawn on. The first is `y` itself. */
+const laneScaleId = (k) => (k === 0 ? "y" : `y${k}`);
+
+/** The stored layouts, keeping only known panel ids and known layouts. */
+function loadLayouts() {
+  const out = new Map();
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) ?? "null");
+    if (raw && typeof raw === "object") {
+      for (const { id } of PLOT_GROUPS) {
+        if (Object.hasOwn(raw, id) && PLOT_LAYOUTS.includes(raw[id]))
+          out.set(id, raw[id]);
+      }
+    }
+  } catch {
+    /* Unreadable or no storage: every panel overlaid. */
+  }
+  return out;
+}
+
+function saveLayouts(layouts) {
+  try {
+    localStorage.setItem(
+      LAYOUT_STORAGE_KEY,
+      JSON.stringify(Object.fromEntries(layouts)),
+    );
+  } catch {
+    /* No storage: the choice lasts until the page closes. */
+  }
+}
+
 /** i-th trace colour: brand palette in order, then a random readable hue. */
 function traceColor(i, palette) {
   const list = palette ?? SHIMMER_TRACE_PALETTE;
@@ -215,7 +294,7 @@ function cssVar(node, name, fallback) {
  *   clear: () => void,
  *   pushEvent: (tSec: number, label: string, kind?: "button"|"ttl"|"other") => void,
  *   destroy: () => void,
- *   panels: Record<string, {id: string, label: string, wrap: HTMLElement, canvas: HTMLCanvasElement, chart: unknown}>,
+ *   panels: Record<string, {id: string, label: string, wrap: HTMLElement, canvas: HTMLCanvasElement, chart: unknown, toggle: HTMLButtonElement|null}>,
  * }}
  */
 export function createStreamPlot(host, opts = {}) {
@@ -240,6 +319,9 @@ export function createStreamPlot(host, opts = {}) {
   let xIsUnix = false;
   let paused = false;
   let destroyed = false;
+  /** Each panel's layout by group id, kept across schemas (DEV-1669). */
+  const layouts = loadLayouts();
+  const layoutOf = (id) => layouts.get(id) ?? PLOT_LAYOUTS[0];
 
   /** The legend name for a signal, or null to leave it out (opts.traceLabel). */
   function traceLabelFor(name) {
@@ -343,6 +425,48 @@ export function createStreamPlot(host, opts = {}) {
     },
   };
 
+  /**
+   * A split panel's lanes (DEV-1669): a divider above each lane after the
+   * first, and each lane's trace named at its top left in the trace's colour,
+   * as the Device Console's split plots do. Draws nothing on an overlaid panel.
+   */
+  const lanePlugin = {
+    id: "shimmerPlotLanes",
+    afterDatasetsDraw(chart) {
+      const area = chart.chartArea;
+      if (!area || !chart.options.scales?.y?.stack) return;
+      const ctx = chart.ctx;
+      const colors = themeColors();
+      ctx.save();
+      ctx.font = "bold 11px sans-serif";
+      ctx.textBaseline = "top";
+      ctx.lineWidth = 1;
+      chart.data.datasets.forEach((ds, i) => {
+        if (!chart.isDatasetVisible(i)) return;
+        const scale = chart.scales[ds.yAxisID ?? "y"];
+        if (!scale) return;
+        if (scale.top > area.top + 1) {
+          const yPx = Math.round(scale.top) + 0.5;
+          ctx.strokeStyle = colors.tick;
+          ctx.beginPath();
+          ctx.moveTo(area.left, yPx);
+          ctx.lineTo(area.right, yPx);
+          ctx.stroke();
+        }
+        const text = ds.laneLabel ?? ds.label ?? "";
+        const x = area.left + 5;
+        const y = scale.top + 4;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = colors.card;
+        ctx.strokeText(text, x, y);
+        ctx.lineWidth = 1;
+        ctx.fillStyle = ds.borderColor;
+        ctx.fillText(text, x, y);
+      });
+      ctx.restore();
+    },
+  };
+
   function ringLength() {
     return Math.max(
       64,
@@ -359,6 +483,7 @@ export function createStreamPlot(host, opts = {}) {
       grid: cssVar(host, "--line", "#e2e8eb"),
       tick: cssVar(host, "--muted", "#64747e"),
       ink: cssVar(host, "--ink", "#17232a"),
+      card: cssVar(host, "--card", "#ffffff"),
     };
   }
 
@@ -415,7 +540,14 @@ export function createStreamPlot(host, opts = {}) {
     }
   }
 
-  function makePanel(def) {
+  /**
+   * One panel: a card holding a chart, and, when it has more than one trace,
+   * the layout toggle at its top right (DEV-1669).
+   *
+   * @param {{id: string, label: string}} def
+   * @param {number} traceCount
+   */
+  function makePanel(def, traceCount) {
     const colors = themeColors();
     const wrap = document.createElement("div");
     wrap.className = "plot-panel";
@@ -425,12 +557,30 @@ export function createStreamPlot(host, opts = {}) {
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", def.label + " plot");
     wrap.appendChild(canvas);
+    let toggle = null;
+    if (traceCount > 1) {
+      toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "plot-layout-toggle";
+      toggle.dataset.panel = def.id;
+      toggle.addEventListener("click", () => {
+        layouts.set(def.id, layoutOf(def.id) === "split" ? "overlay" : "split");
+        saveLayouts(layouts);
+        if (panels[def.id]) applyLayout(panels[def.id]);
+      });
+      wrap.appendChild(toggle);
+    }
     grid.appendChild(wrap);
+
+    /* Chart.js's own legend click shows and hides a trace. Re-lay the panel
+       after it: a hidden trace leaves the autoscale, and a split panel's lanes
+       are the visible traces. */
+    const legendClick = ChartCtor.defaults?.plugins?.legend?.onClick;
 
     const chart = new ChartCtor(canvas.getContext("2d"), {
       type: "line",
       data: { datasets: [] },
-      plugins: [markerPlugin],
+      plugins: [markerPlugin, lanePlugin],
       options: {
         // The fast path: no parsing (points are already {x,y}), no
         // normalisation pass (they are sorted ascending), no animation. All
@@ -479,6 +629,10 @@ export function createStreamPlot(host, opts = {}) {
             display: true,
             position: "top",
             labels: { color: colors.ink, boxWidth: 10, boxHeight: 10 },
+            onClick(e, item, legend) {
+              legendClick?.call(this, e, item, legend);
+              if (panels[def.id]) applyLayout(panels[def.id]);
+            },
           },
           tooltip: { enabled: false },
           title: { display: true, text: def.label, color: colors.ink },
@@ -486,7 +640,146 @@ export function createStreamPlot(host, opts = {}) {
       },
     });
 
-    return { id: def.id, label: def.label, wrap, canvas, chart };
+    return {
+      id: def.id,
+      label: def.label,
+      wrap,
+      canvas,
+      chart,
+      toggle,
+      /** This panel's traces, in dataset order. */
+      series: [],
+      /** The unit every trace shares, or "" — the overlaid axis's title. */
+      unit: "",
+    };
+  }
+
+  /** A trace's unit for the kind it plots, or "". */
+  const unitOf = (s) => s.units?.get(s.kind ?? null) ?? "";
+
+  function yTitle(unit, colors) {
+    return unit
+      ? { display: true, text: axisUnitLabel(unit), color: colors.tick }
+      : { display: false };
+  }
+
+  /** Whether `panel` draws split: chosen, and more than one trace to split. */
+  const isSplit = (panel) =>
+    panel.series.length > 1 && layoutOf(panel.id) === "split";
+
+  /**
+   * Lay `panel` out as its layout says (DEV-1669): every trace on the `y`
+   * scale, or each visible trace on a lane of its own. A lane is a y scale in
+   * Chart.js's stack "lanes", so the lanes share the plot's height, top to
+   * bottom in legend order. A hidden trace gets no lane. Then pin the ranges
+   * and redraw, which works while paused too.
+   */
+  function applyLayout(panel) {
+    const chart = panel.chart;
+    const scales = chart.options.scales;
+    const colors = themeColors();
+    const split = isSplit(panel);
+    let lanes = [];
+    if (split) {
+      lanes = panel.series.filter((s, i) => chart.isDatasetVisible(i));
+      if (!lanes.length) lanes = panel.series.slice(0, 1);
+    }
+    // Drop the lanes the last layout made; `y` stays, as lane one or the axis.
+    for (const id of Object.keys(scales)) {
+      if (/^y\d+$/.test(id)) delete scales[id];
+    }
+    for (const s of panel.series) s.dataset.yAxisID = "y";
+    const y = scales.y;
+    if (!split) {
+      delete y.stack;
+      delete y.stackWeight;
+      y.ticks.maxTicksLimit = 6;
+      y.title = yTitle(panel.unit, colors);
+    } else {
+      /* Chart.js stacks a stack's scales from the bottom up in the order they
+         were declared, so the last trace takes `y` and the first the top lane:
+         the lanes read top to bottom in legend order. */
+      for (let k = 0; k < lanes.length; k++) {
+        const s = lanes[lanes.length - 1 - k];
+        const id = laneScaleId(k);
+        if (k > 0) {
+          scales[id] = {
+            type: "linear",
+            position: "left",
+            grid: { color: colors.grid },
+            ticks: { color: colors.tick },
+          };
+        }
+        const lane = scales[id];
+        lane.stack = "lanes";
+        lane.stackWeight = 1;
+        lane.ticks.maxTicksLimit = SPLIT_LANE_TICKS;
+        lane.title = yTitle(unitOf(s), colors);
+        s.dataset.yAxisID = id;
+      }
+    }
+    // The panel grows a lane at a time; theme.css says by how much.
+    if (lanes.length > 1)
+      panel.wrap.style.setProperty(
+        "--plot-extra-lanes",
+        String(lanes.length - 1),
+      );
+    else panel.wrap.style.removeProperty("--plot-extra-lanes");
+    panel.wrap.dataset.layout = split ? "split" : "overlay";
+    syncToggle(panel);
+    applyRanges(panel);
+    chart.update("none");
+  }
+
+  /** The toggle's icon, tooltip and accessible name, for the panel's layout. */
+  function syncToggle(panel) {
+    const btn = panel.toggle;
+    if (!btn) return;
+    const layout = layoutOf(panel.id);
+    if (btn.dataset.layout === layout) return;
+    const label = plotLayoutToggleLabel(layout);
+    btn.innerHTML = LAYOUT_ICONS[layout === "split" ? "overlay" : "split"];
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.dataset.layout = layout;
+  }
+
+  /**
+   * Pin each y scale to the traces it draws: the overlaid axis to every
+   * visible trace, a lane to its own. From the extents `draw` took of the
+   * window, so a layout change or a legend click needs no refill.
+   */
+  function applyRanges(panel) {
+    const chart = panel.chart;
+    const scales = chart.options.scales;
+    const pin = (scale, minY, maxY) => {
+      if (!scale) return;
+      if (Number.isFinite(minY) && Number.isFinite(maxY)) {
+        const padded = padRange(minY, maxY);
+        scale.min = padded.minY;
+        scale.max = padded.maxY;
+      } else {
+        // Nothing in the window but NaN — let Chart.js pick, rather than
+        // pinning the axis to a stale range.
+        delete scale.min;
+        delete scale.max;
+      }
+    };
+    if (isSplit(panel)) {
+      panel.series.forEach((s, i) => {
+        if (chart.isDatasetVisible(i))
+          pin(scales[s.dataset.yAxisID], s.minY, s.maxY);
+      });
+      return;
+    }
+    let minY = Infinity;
+    let maxY = -Infinity;
+    panel.series.forEach((s, i) => {
+      if (!chart.isDatasetVisible(i)) return;
+      if (s.minY < minY) minY = s.minY;
+      if (s.maxY > maxY) maxY = s.maxY;
+    });
+    pin(scales.y, minY, maxY);
   }
 
   function applyTheme() {
@@ -496,8 +789,14 @@ export function createStreamPlot(host, opts = {}) {
       o.scales.x.grid.color = colors.grid;
       o.scales.x.ticks.color = colors.tick;
       o.scales.x.title.color = colors.tick;
-      o.scales.y.grid.color = colors.grid;
-      o.scales.y.ticks.color = colors.tick;
+      // `y`, and a split panel's other lanes, `y1`, `y2`, ...
+      for (const id of Object.keys(o.scales)) {
+        if (!/^y\d*$/.test(id)) continue;
+        const y = o.scales[id];
+        y.grid.color = colors.grid;
+        y.ticks.color = colors.tick;
+        if (y.title?.display) y.title.color = colors.tick;
+      }
       o.plugins.legend.labels.color = colors.ink;
       o.plugins.title.color = colors.ink;
       panel.chart.update("none");
@@ -538,23 +837,18 @@ export function createStreamPlot(host, opts = {}) {
       s.dataset.label = s.kind
         ? `${name} (${s.kind}${unit ? `, ${axisUnitLabel(unit)}` : ""})`
         : name;
+      // A split lane's caption: the name alone, its unit is on the lane's axis.
+      s.dataset.laneLabel = name;
     });
 
     /* One axis title per panel, and only when every trace on it agrees — which
        is why this lives here rather than in setSchema: the answer changes when
-       `setKind` switches between raw counts and calibrated units. */
-    const colors = themeColors();
+       `setKind` switches between raw counts and calibrated units. A split
+       panel titles each lane with its own trace's unit instead. */
     for (const panel of Object.values(panels)) {
-      const units = new Set(
-        series
-          .filter((s) => s.group === panel.id)
-          .map((s) => s.units?.get(s.kind ?? null) ?? ""),
-      );
-      const shared = units.size === 1 ? [...units][0] : "";
-      panel.chart.options.scales.y.title = shared
-        ? { display: true, text: axisUnitLabel(shared), color: colors.tick }
-        : { display: false };
-      panel.chart.update("none");
+      const units = new Set(panel.series.map(unitOf));
+      panel.unit = units.size === 1 ? [...units][0] : "";
+      applyLayout(panel);
     }
   }
 
@@ -617,7 +911,7 @@ export function createStreamPlot(host, opts = {}) {
     for (const def of PLOT_GROUPS) {
       const names = namesByGroup.get(def.id);
       if (!names?.length) continue;
-      const panel = makePanel(def);
+      const panel = makePanel(def, names.length);
       panels[def.id] = panel;
       names.forEach((name, i) => {
         const entry = byName.get(name);
@@ -634,7 +928,7 @@ export function createStreamPlot(host, opts = {}) {
           tension: 0,
         };
         panel.chart.data.datasets.push(dataset);
-        series.push({
+        const s = {
           name,
           label: traceLabelFor(name) ?? name,
           group: def.id,
@@ -644,7 +938,12 @@ export function createStreamPlot(host, opts = {}) {
           buf: new Float32Array(maxPoints),
           pool,
           dataset,
-        });
+          // The trace's extent in the window `draw` last filled, for the axes.
+          minY: Infinity,
+          maxY: -Infinity,
+        };
+        series.push(s);
+        panel.series.push(s);
       });
     }
 
@@ -729,13 +1028,13 @@ export function createStreamPlot(host, opts = {}) {
     const xMin = Math.max(tMin, tOldest);
 
     // One pass per panel: fill each of its series' point arrays from the ring
-    // and take the panel's y extent as we go.
+    // and take each one's y extent as we go; `applyRanges` turns those into
+    // the panel's axis, or its lanes' (DEV-1669).
     for (const panel of Object.values(panels)) {
-      let minY = Infinity;
-      let maxY = -Infinity;
       let points = 0;
-      for (const s of series) {
-        if (s.group !== panel.id) continue;
+      for (const s of panel.series) {
+        let minY = Infinity;
+        let maxY = -Infinity;
         const pool = s.pool;
         const data = s.dataset.data;
         let k = 0;
@@ -753,19 +1052,11 @@ export function createStreamPlot(host, opts = {}) {
           if (v > maxY) maxY = v;
         }
         if (data.length !== k) data.length = k;
+        s.minY = minY;
+        s.maxY = maxY;
         points = Math.max(points, k);
       }
-      const y = panel.chart.options.scales.y;
-      if (Number.isFinite(minY) && Number.isFinite(maxY)) {
-        const padded = padRange(minY, maxY);
-        y.min = padded.minY;
-        y.max = padded.maxY;
-      } else {
-        // Every sample in the window was NaN — let Chart.js pick, rather than
-        // pinning the axis to a stale range.
-        delete y.min;
-        delete y.max;
-      }
+      applyRanges(panel);
       const x = panel.chart.options.scales.x;
       if (points > 1) {
         x.min = xMin;
@@ -918,10 +1209,17 @@ export function createStreamPlot(host, opts = {}) {
     for (const s of series) {
       s.buf.fill(NaN);
       s.dataset.data.length = 0;
+      s.minY = Infinity;
+      s.maxY = -Infinity;
     }
     for (const panel of Object.values(panels)) {
-      delete panel.chart.options.scales.y.min;
-      delete panel.chart.options.scales.y.max;
+      // `y`, and a split panel's other lanes.
+      for (const id of Object.keys(panel.chart.scales)) {
+        const y = /^y\d*$/.test(id) ? panel.chart.options.scales[id] : null;
+        if (!y) continue;
+        delete y.min;
+        delete y.max;
+      }
       /* The x range too. `draw` pins it whenever it has more than one point,
          and dropping only the y range left the axis showing the time window of
          the samples just discarded — so switching raw/cal, which clears,
