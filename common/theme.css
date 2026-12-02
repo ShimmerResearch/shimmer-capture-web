@@ -740,6 +740,91 @@ details.group > summary::-webkit-details-marker {
 }
 
 /* =========================================================================
+   ExG card (common/exg-panel.js), in the sensor grid beside the other
+   sensors: the modes as radio rows drawn like their checkbox rows, then gain,
+   resolution and an Advanced disclosure as label-and-select rows.
+   ========================================================================= */
+
+.exg-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* The rows set their own display, which would beat the hidden attribute's;
+   the card hides the Custom row and other modes' settings. */
+.exg-panel [hidden] {
+  display: none !important;
+}
+
+.exg-mode {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.exg-mode > input {
+  width: auto;
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.exg-mode-hint {
+  font-size: 11px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.exg-mode.disabled {
+  color: var(--faint);
+}
+
+.exg-panel .warn-text {
+  color: var(--warn);
+}
+
+.exg-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.exg-setting {
+  display: grid;
+  grid-template-columns: minmax(0, 7.5em) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+}
+
+.exg-setting > label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.exg-setting > select {
+  width: 100%;
+  min-width: 0;
+}
+
+.exg-advanced > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 0;
+}
+
+.exg-advanced[open] > summary {
+  margin-bottom: 4px;
+}
+
+/* =========================================================================
    Tabs — WAI-ARIA tablist, wired by initTabs() in common/ui-chrome.js.
    Markup: .tabs > button[data-tab="panelId"], plus .tab[id] panels.
    ========================================================================= */

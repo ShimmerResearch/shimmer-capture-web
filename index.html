@@ -114,7 +114,9 @@
         margin: 0 0 6px;
       }
 
-      .sensor-group label {
+      /* Direct children only: the ExG card's mode rows and setting labels
+         are labels too, and carry their own styles (theme.css). */
+      .sensor-group > label {
         display: flex;
         align-items: center;
         gap: 6px;
@@ -122,7 +124,7 @@
         font-size: 13px;
       }
 
-      .sensor-group label input {
+      .sensor-group > label input {
         width: auto;
         flex: 0 0 auto;
       }
@@ -1417,7 +1419,6 @@
         describeShimmer3Caps,
         LIVE_OVERLAYS,
         buildApplyPlan,
-        EXG_MODES,
         SENSOR_GROUPS,
         SENSOR_LABELS,
         configKeysForDirtyFields,
@@ -1433,6 +1434,16 @@
       import { createRtcDriftPanel } from "./common/rtc-drift-panel.js";
       import { createSrNumberPanel } from "./common/sr-number-panel.js";
       import { createBtModuleUpdate } from "./common/bt-module-update.js";
+      import {
+        createExgPanel,
+        readExgState,
+        setExgResolution,
+        gainEdits,
+        gainLabel,
+        describeExgState,
+        exgTraceLabel,
+        SR_EXG_UNIFIED,
+      } from "./common/exg-panel.js";
       import { readDeviceRwc, canReadRwc } from "./common/device-clock.js";
       import {
         createMockShimmer3RTransport,
@@ -1479,13 +1490,13 @@
       /** Device stream clock: the timestamp counts 32.768 kHz ticks. */
       const TICKS_PER_SECOND = 32768;
 
-      /** The ExG bits the ExG mode control owns, never the checkbox grid. */
-      const EXG_16BIT_MASK =
+      /** The ExG bits the ExG block owns, never the checkbox grid. */
+      const EXG_ANY_MASK =
+        sdk.EXG_ANY_MASK ??
         (sdk.SensorBitmapShimmer3?.SENSOR_EXG1_16BIT ?? 0) |
-        (sdk.SensorBitmapShimmer3?.SENSOR_EXG2_16BIT ?? 0);
-      const EXG_24BIT_MASK =
-        (sdk.SensorBitmapShimmer3?.SENSOR_EXG1_24BIT ?? 0) |
-        (sdk.SensorBitmapShimmer3?.SENSOR_EXG2_24BIT ?? 0);
+          (sdk.SensorBitmapShimmer3?.SENSOR_EXG2_16BIT ?? 0) |
+          (sdk.SensorBitmapShimmer3?.SENSOR_EXG1_24BIT ?? 0) |
+          (sdk.SensorBitmapShimmer3?.SENSOR_EXG2_24BIT ?? 0);
 
       /** Overlay method name -> {configKey, method, arg, label}. */
       const OVERLAY_BY_METHOD = new Map(
@@ -1695,7 +1706,7 @@
         location.hostname,
       );
       const missingWhy = localServer
-        ? "its build isn't in vendor/logandstream/ (run sync-host-core.ps1)"
+        ? "its build isn't in vendor/host-core/ (run sync-host-core.ps1)"
         : "this page doesn't carry its build until shimmer-host-core is public";
       if (engineChoice.ignored !== null) {
         log.warn(
@@ -2087,8 +2098,20 @@
       let soundLevelSupport = null;
       /** Sensor bitmap in `deviceImage`. */
       let baselineSensors = 0;
-      /** ExG preset the user picked since the last read. */
-      let exgMode = "off";
+      /**
+       * The ExG block (DEV-1651). It holds no ExG state: the register banks
+       * and sensor bitmap in the working image are the configuration, and it
+       * draws them.
+       */
+      let exgPanel = null;
+      /** The width a mode turned on from Off will use; Consensys shows 24-bit. */
+      let exgPendingResolution = "24bit";
+      /**
+       * The sampling rate the ExG data rate was last derived for. When the
+       * rate of a Shimmer3 with an ExG board is edited, both chips' data rate
+       * follows it, as the Java driver's setExGRateFromFreq does (followRateWithExg).
+       */
+      let exgRateSeenHz = null;
 
       /** Set once per stream, from the first frame. */
       let csvColumns = null;
@@ -2422,6 +2445,8 @@
         // Streaming and SD logging live in variables, not in the DOM the
         // connection strip watches, and every change to them comes here.
         updateConnStrip();
+        // The ExG block follows the link as well as the image.
+        syncExgPanel();
         // Capability floors the markup gates on but only the page can know.
         caps.record = !!csvColumns;
         /* Each stop says what it stops. STOP_STREAMING (0x20) leaves an SD
@@ -3715,7 +3740,9 @@
         const exp = fieldValue("expPower");
         return {
           enabledSensors: sensorsFromImage(),
-          exgMode,
+          /* The ExG block writes its bits into the image as it is used, so the
+                   bits are never behind the control and the rules can read them. */
+          exgMode: null,
           expPower: exp === undefined ? null : Number(exp) ? 1 : 0,
           /* Only claim a generation the device actually stated. The rules gate
                    the bridge amplifier on it, and asserting a default would refuse a
@@ -3743,13 +3770,6 @@
         form.refresh();
       }
 
-      /** Put the ExG mode control back to "off", after the rules cleared it. */
-      function resetExgMode() {
-        exgMode = "off";
-        const select = $("exgMode");
-        if (select) select.value = "off";
-      }
-
       /**
        * What the rules changed, waiting to be shown once the form has settled.
        *
@@ -3761,7 +3781,22 @@
       /** Last violation set logged, so an edit does not repeat it every time. */
       let lastSensorRuleWarning = "";
 
+      /** Add the ECG/EMG (ExG) card to the sensor grid, unless the layout has no ExG fields. */
+      function appendExgGroup(grid) {
+        if (layout?.idxExg1 === undefined) return;
+        exgPanel = createExgPanel({ onEdit: onExgEdit });
+        grid.appendChild(
+          el(
+            "div",
+            { class: "sensor-group", id: "exgGroup" },
+            el("h3", {}, "ECG/EMG (ExG)"),
+            exgPanel.node,
+          ),
+        );
+      }
+
       function buildSensorGrid() {
+        exgPanel = null;
         const grid = el("div", { class: "sensor-groups" });
         for (const group of SENSOR_GROUPS) {
           const bits = group.keys
@@ -3789,7 +3824,15 @@
               ),
             ),
           );
+          /* The ECG/EMG front end (DEV-1651), a sensor card like the rest
+                   and beside the other expansion-board sensors, as Consensys has
+                   its ECG/EMG tile among the sensor tiles. It owns the four ExG
+                   bits the boxes leave out; its raw register banks stay in the
+                   ExG group. */
+          if (group.id === "bio") appendExgGroup(grid);
         }
+        // Last, if there was no Biophysical card to follow.
+        if (!exgPanel) appendExgGroup(grid);
         /* Byte 233 (DEV-99): what the microphone keeps, as enables. The
                  four modes are every combination of the fingerprint and raw
                  audio (`joinAudioMode`), recorded only while logging to SD, into
@@ -4093,8 +4136,9 @@
         if (!key) return;
         const result = sdk.applySensorToggle(ruleState(), key, !!box.checked);
 
+        /* A sensor that cannot share with ExG clears the ExG bits here, and
+                 the ExG block shows Off once afterImageEdit redraws it. */
         sensorsToImage(result.enabledSensors);
-        if (result.exgOff) resetExgMode();
         writeDerivedExpPower(result.expPower);
 
         log.log(`sensor bitmap now ${hexMask(result.enabledSensors)}`);
@@ -4268,78 +4312,298 @@
       }
 
       // =====================================================================
-      // ExG preset and the sampling-rate helper
+      // The ExG block (DEV-1651) and the sampling-rate helper
       // =====================================================================
 
-      /** Build the ExG mode control, ready to inject into the form. */
-      function buildExgControl() {
-        const select = el(
-          "select",
-          { id: "exgMode", onchange: onExgModeChange },
-          EXG_MODES.map((m) => el("option", { value: m.id }, m.label)),
+      /*
+       * The ExG block configures the ADS1292R front end the way Consensys's
+       * ECG/EMG tile does: a mode (ECG, EMG, ExG Test, Respiration), a gain for
+       * every channel, a resolution, and the advanced settings. Every edit is
+       * turned straight into bytes in the working image — both register banks
+       * (bytes 10-29) and the ExG bits of the sensor bitmap — so the image is
+       * the one statement of what Apply will write, and the block only draws
+       * it. Apply writes the image, then the banks again with SET_EXG_REGS so
+       * the client reads them back and calibrates the stream at the new gain.
+       */
+
+      /** Both register banks in `image` (the working image by default). */
+      function exgBanksFrom(image = form?.getImage()) {
+        if (!image || !layout) return null;
+        const a = layout.idxExg1;
+        const b = layout.idxExg2;
+        if (a == null || b == null) return null;
+        return { exg1: image.slice(a, a + 10), exg2: image.slice(b, b + 10) };
+      }
+
+      /**
+       * Write both banks into the working image. Through `form.refresh()`, as
+       * `writeDerivedExpPower` does, so the raw bank fields redraw and show as
+       * changed without a synthetic edit event.
+       */
+      function exgBanksToImage(banks) {
+        const image = form?.getImage();
+        if (!image || !layout) return;
+        image.set(banks.exg1, layout.idxExg1);
+        image.set(banks.exg2, layout.idxExg2);
+        form.refresh();
+      }
+
+      /** What `image` says about the ExG front end, or null. */
+      function exgStateFrom(image = form?.getImage()) {
+        const banks = exgBanksFrom(image);
+        if (!banks) return null;
+        try {
+          return readExgState({
+            ...banks,
+            enabledSensors: sensorsFromImage(image),
+          });
+        } catch (e) {
+          log.warn(`could not read the ExG registers: ${e.message}`);
+          return null;
+        }
+      }
+
+      /** Whether the working image's ExG banks differ from the sensor's. */
+      function exgBanksChanged() {
+        const now = exgBanksFrom();
+        const was = deviceImage ? exgBanksFrom(deviceImage) : null;
+        if (!now || !was) return false;
+        const differ = (x, y) => x.some((v, i) => v !== y[i]);
+        return differ(now.exg1, was.exg1) || differ(now.exg2, was.exg2);
+      }
+
+      /** The sampling rate the working image holds, in Hz, or NaN. */
+      function imageRateHz() {
+        const divider = Number(fieldValue("samplingRate"));
+        return Number.isFinite(divider) && divider > 0
+          ? sdk.divisorToSamplingRate(divider)
+          : NaN;
+      }
+
+      /** Whether this board carries ExG at all, by the sensor rules. */
+      function exgGate() {
+        if (!HAS_SENSOR_RULES) return { blocked: false, reason: "" };
+        try {
+          const a = sdk.sensorAvailability("EXG", ruleState());
+          return {
+            blocked: !a.available && a.gate === "block",
+            reason: a.reason ?? "",
+          };
+        } catch {
+          return { blocked: false, reason: "" };
+        }
+      }
+
+      /**
+       * Respiration needs the SR47 ExG-unified board: the Java driver offers
+       * it on no other (listOfCompatibleVersionInfoExgRespiration), because the
+       * older SR37 ECG/EMG board has no respiration circuit.
+       */
+      function exgRespirationAvailability() {
+        const id = srBoard?.boardId ?? null;
+        if (id === SR_EXG_UNIFIED) return { available: true, reason: "" };
+        return {
+          available: false,
+          reason:
+            id == null
+              ? "Respiration needs the SR47 ExG board, and this sensor has not said which board it has."
+              : `Respiration needs the SR47 ExG board; this sensor has an SR${id}.`,
+        };
+      }
+
+      /** Redraw the ExG block from the working image. */
+      function syncExgPanel() {
+        if (!exgPanel) return;
+        followRateWithExg();
+        exgPanel.sync({
+          state: deviceImage ? exgStateFrom() : null,
+          enabled: !!form && !!client && !!deviceImage,
+          gate: exgGate(),
+          respiration: exgRespirationAvailability(),
+          pendingResolution: exgPendingResolution,
+        });
+      }
+
+      /**
+       * Keep both chips' data rate with the sampling rate on a Shimmer3 with
+       * an ExG board, as the Java driver's setExGRateFromFreq does whenever the
+       * rate is set there, ExG on or off. A Shimmer3R's ExG data rate is set
+       * only when a mode is picked, and shimmer-host-core does the same
+       * (configure.rs, exg_rate). Only on a change of rate in the working
+       * image: a configuration as read is never rewritten.
+       */
+      function followRateWithExg() {
+        const hz = imageRateHz();
+        if (!Number.isFinite(hz)) return;
+        if (exgRateSeenHz === null || hz === exgRateSeenHz) {
+          exgRateSeenHz = hz;
+          return;
+        }
+        exgRateSeenHz = hz;
+        if (typeof sdk.exgRateSettingFromFreq !== "function") return;
+        const exgBoard = [SR_EXG_UNIFIED, 37].includes(srBoard?.boardId);
+        if (identifiedHardwareVersion !== 3 || !exgBoard) return;
+        const state = exgStateFrom();
+        if (!state) return;
+        const setting = sdk.exgRateSettingFromFreq(hz);
+        if (state.knobs.dataRate === setting) return;
+        exgBanksToImage(
+          sdk.applyExgKnobEdits(state.banks, [
+            { field: "dataRate", value: setting },
+          ]),
         );
-        return el(
-          "div",
-          { class: "field" },
-          el("label", { for: "exgMode" }, "ExG mode"),
-          select,
-          el("div", {
-            class: "field-hint",
-            text:
-              "Installs a known-good ADS1292R register bank and takes over the " +
-              "ExG sensor bits. Its oversampling ratio is derived from the " +
-              "sampling rate, so it is always applied last.",
-          }),
+        const label =
+          sdk.EXG_KNOBS?.dataRate?.options?.find((o) => o.value === setting)
+            ?.label ?? String(setting);
+        log.log(
+          `ExG data rate set to ${label} on both chips, to follow the sampling rate (${fmtHz(hz)})`,
         );
       }
 
-      function onExgModeChange(event) {
-        exgMode = event.target.value;
-        if (exgMode === "off") {
-          log.log("the ExG registers will be left as stored");
-          afterImageEdit();
+      /** One edit from the ExG block. */
+      function onExgEdit(edit) {
+        const state = exgStateFrom();
+        if (!state) return;
+        try {
+          switch (edit.kind) {
+            case "mode":
+              exgSetMode(edit.preset, state);
+              break;
+            case "resolution":
+              exgSetResolution(edit.resolution, state);
+              break;
+            case "gain":
+              exgSetKnobs(
+                gainEdits(edit.setting),
+                `gain ${gainLabel(edit.setting)} on all four channels`,
+              );
+              break;
+            case "knob":
+              exgSetKnobs(
+                [{ field: edit.field, value: edit.value }],
+                `${sdk.EXG_KNOBS?.[edit.field]?.label ?? edit.field} changed`,
+              );
+              break;
+          }
+        } catch (e) {
+          /* The knob table refuses a value its mode does not offer, and a
+                   respiration setting while respiration is off. The controls only
+                   offer legal values, so this is a backstop worth seeing. */
+          log.warn(`ExG: ${e.message}`);
+          showToast(e.message, "warn");
+        }
+        afterImageEdit();
+      }
+
+      /**
+       * Pick a mode, as clicking a Consensys tile does: the mode's default
+       * registers (its gain included) at the chosen resolution, the data rate
+       * from the sampling rate, every sensor ExG cannot share with unticked,
+       * and the expansion rail derived. Off clears the ExG bits only — the
+       * chips are no longer sampled, and their registers are kept, which is
+       * how the Java driver turns ExG off.
+       */
+      function exgSetMode(preset, state) {
+        const before = describeExgState(state);
+        let mask = sensorsFromImage();
+        let expPower = null;
+        let changes = [];
+
+        if (preset === "off") {
+          if (HAS_SENSOR_RULES) {
+            const r = sdk.applySensorToggle(ruleState(), "EXG", false);
+            mask = r.enabledSensors;
+            expPower = r.expPower;
+            changes = r.changes;
+          } else {
+            mask &= ~EXG_ANY_MASK;
+          }
+          sensorsToImage(mask);
+          writeDerivedExpPower(expPower);
+          for (const c of changes) log.log(`sensor rule: ${c.reason}`);
+          pendingRuleNote = changes.length
+            ? { lead: "ExG turned off:", changes }
+            : null;
+          log.log(
+            `ExG: ${before} → Off. The chips are no longer sampled; their registers are kept as stored.`,
+          );
           return;
         }
 
-        /* Enabling ExG is a sensor choice like any other, so it goes through
-                 the same rules: everything sharing the expansion connector or an ADC
-                 input with the ExG front end is unticked, and the rail is derived.
-                 Then the preset's own width bits go on — the presets all stream
-                 16-bit, so the stored image has to say so too, or the running and
-                 stored configurations disagree until the sensor next reboots. */
+        const resolution =
+          state.preset !== "off" && state.resolution
+            ? state.resolution
+            : exgPendingResolution;
         if (HAS_SENSOR_RULES) {
-          const result = sdk.applySensorToggle(ruleState(), "EXG", true);
-          sensorsToImage(
-            (result.enabledSensors | EXG_16BIT_MASK) & ~EXG_24BIT_MASK,
-          );
-          writeDerivedExpPower(result.expPower);
-          for (const change of result.changes) {
-            log.log(`sensor rule: ${change.reason}`);
-          }
-          pendingRuleNote = {
-            lead: `ExG mode "${exgMode}" selected:`,
-            changes: [
-              {
-                key: "EXG",
-                reason:
-                  "16-bit ExG bits set in the image, to match what the preset streams.",
-              },
-              ...result.changes,
-            ],
-          };
+          const r = sdk.applySensorToggle(ruleState(), "EXG", true);
+          mask = r.enabledSensors;
+          expPower = r.expPower;
+          changes = [...r.changes];
         } else {
-          sensorsToImage(
-            (sensorsFromImage() | EXG_16BIT_MASK) & ~EXG_24BIT_MASK,
-          );
-          /* The ExG front end runs off the internal expansion rail on a
-                   Shimmer3, and Consensys sets this bit for ExG on every platform;
-                   the SDK helper switches it on live, so record it in the image too. */
-          setFieldValue("expPower", 1);
+          // Consensys sets the internal expansion rail for ExG on every platform.
+          expPower = 1;
         }
-        log.log(
-          `ExG mode "${exgMode}" selected — 16-bit ExG bits and the internal expansion rail set in the image`,
+        /* applyExgPreset also clears the Java driver's ExG conflict list; say
+                 so for anything it takes that the rules left. */
+        for (const c of sdk.exgConflictingSensors?.(mask) ?? []) {
+          changes.push({
+            key: c.label,
+            from: 1,
+            to: 0,
+            reason: `${c.label} unticked — Consensys turns it off with ExG.`,
+          });
+        }
+        const result = sdk.applyExgPreset(
+          {
+            exg1: state.banks.exg1,
+            exg2: state.banks.exg2,
+            enabledSensors: mask,
+            samplingRateHz: imageRateHz(),
+            hardwareVersion: identifiedHardwareVersion ?? undefined,
+            // Its boardId and boardRev decide whether the chips share a clock.
+            expansionBoard: srBoard ?? null,
+          },
+          preset,
+          resolution,
         );
-        afterImageEdit();
+        exgBanksToImage(result);
+        sensorsToImage(result.enabledSensors);
+        writeDerivedExpPower(expPower);
+        exgRateSeenHz = imageRateHz();
+        for (const c of changes) log.log(`sensor rule: ${c.reason}`);
+        pendingRuleNote = changes.length
+          ? {
+              lead: `ExG ${describeExgState(exgStateFrom())} selected:`,
+              changes,
+            }
+          : null;
+        log.log(
+          `ExG: ${before} → ${describeExgState(exgStateFrom())}, with that mode's default registers`,
+        );
+      }
+
+      /**
+       * Resolution lives in the sensor bitmap alone: each enabled chip's enable
+       * bit is its 16-bit or its 24-bit flag (ShimmerObject.setExGResolution).
+       * With ExG off it is remembered for the next mode.
+       */
+      function exgSetResolution(resolution, state) {
+        exgPendingResolution = resolution;
+        const text = resolution === "24bit" ? "24-bit" : "16-bit";
+        if (state.preset === "off") {
+          log.log(`ExG: the next mode will stream at ${text}`);
+          return;
+        }
+        sensorsToImage(setExgResolution(sensorsFromImage(), resolution));
+        log.log(`ExG: ${text} on every enabled chip`);
+      }
+
+      /** Advanced settings and the gain: register edits through the SDK's knob table. */
+      function exgSetKnobs(edits, what) {
+        const banks = exgBanksFrom();
+        if (!banks) return;
+        exgBanksToImage(sdk.applyExgKnobEdits(banks, edits));
+        log.log(`ExG: ${what}`);
       }
 
       /**
@@ -4477,8 +4741,8 @@
       }
 
       /**
-       * Add the three controls the page owns rather than the schema: the sensor
-       * checkbox grid, the ExG preset and the sampling-rate helper.
+       * Add the controls the page owns rather than the schema: the sensor
+       * checkbox grid with the ExG block in it, and the sampling-rate helper.
        */
       function injectOwnControls() {
         const host = $("configForm");
@@ -4496,10 +4760,6 @@
             details.open = true;
           }
         }
-
-        const exgBody = host.querySelector('[data-group-body="exg"]');
-        if (exgBody)
-          exgBody.insertBefore(buildExgControl(), exgBody.firstChild);
 
         const samplingBody = host.querySelector('[data-group-body="sampling"]');
         if (samplingBody) {
@@ -4539,9 +4799,9 @@
         }
 
         /* The two ExG register banks are opaque 10-byte runs, and the ExG
-                 preset above is what installs a known-good one. They stay editable
-                 for anyone who really does have a register bank to paste, but they
-                 are worth a word of explanation. */
+                 block in Sensor Enables is what writes them. They stay editable for
+                 anyone who really does have a register bank to paste, but they are
+                 worth a word of explanation. */
         for (const key of ["exg1", "exg2"]) {
           const wrap = host.querySelector(`.field[data-field-key="${key}"]`);
           if (!wrap) continue;
@@ -4549,8 +4809,8 @@
             el("div", {
               class: "field-hint muted",
               text:
-                "Raw hex. Choosing an ExG mode above installs a known-good " +
-                "bank on the sensor instead, and these are re-read afterwards.",
+                "Raw hex. The ECG/EMG (ExG) settings in Sensor Enables write " +
+                "these bytes, and show a bank typed here.",
             }),
           );
         }
@@ -4563,6 +4823,8 @@
         syncSensorGrid();
         syncRateReadout();
         syncRateCoverage();
+        // Before the hex view: a rate change can move the ExG data-rate bits.
+        syncExgPanel();
         syncSensorRules();
         renderHex();
         regate();
@@ -4960,29 +5222,16 @@
           if (label)
             label.title = sensorBoxTitle(key, Number(box.dataset.sensorBit));
         }
-        const exg = $("exgMode");
-        if (exg) {
-          let availability = null;
-          try {
-            availability = sdk.sensorAvailability("EXG", state);
-          } catch {
-            availability = null;
-          }
-          const exgBitsSet =
-            (state.enabledSensors & (sdk.EXG_ANY_MASK ?? 0)) !== 0;
-          exg.disabled =
-            !!availability &&
-            !availability.available &&
-            availability.gate === "block" &&
-            !exgBitsSet;
-        }
+        /* The ExG block gates itself the same way (exgGate): its modes are
+                 refused on a board without ExG unless ExG is already on, so it can
+                 still be turned off. */
       }
 
       /** The Fix button: apply what the rules would do, and say what it did. */
       function applyRuleDerivations(check) {
         const before = sensorsFromImage();
+        // An ExG the fix turns off is in these bits; the ExG block redraws.
         sensorsToImage(check.derivations.enabledSensors);
-        if (check.derivations.exgOff) resetExgMode();
         writeDerivedExpPower(check.derivations.expPower);
         for (const change of check.changes) {
           log.log(`sensor rule fix: ${change.reason}`);
@@ -5165,9 +5414,8 @@
         form.captureBaseline();
         applyIdentityPlaceholders();
         baselineSensors = sensorsFromImage();
-        exgMode = "off";
-        const select = $("exgMode");
-        if (select) select.value = "off";
+        // The ExG data rate follows rate edits from here on, not this read.
+        exgRateSeenHz = null;
         $("imPill").textContent = `${form.getImage().length} bytes read`;
         $("imPill").classList.add("on");
         afterImageEdit();
@@ -5217,12 +5465,10 @@
         return out;
       }
 
+      /* The ExG block's edits are already here: its register banks are schema
+               fields, and its bits are part of the sensor bitmap. */
       function dirtyCount() {
-        return (
-          changedFields().length +
-          (sensorsChanged() ? 1 : 0) +
-          (exgMode !== "off" ? 1 : 0)
-        );
+        return changedFields().length + (sensorsChanged() ? 1 : 0);
       }
 
       function updateDirtyPill() {
@@ -5241,13 +5487,11 @@
           mode,
           streaming,
           recording: sdLogging,
-          exgModeChanged: exgMode !== "off",
+          /* New register banks go to the chips again after the image, so the
+                   client reads them back and calibrates the stream at their gain. */
+          exgModeChanged: exgBanksChanged(),
           sensorsChanged: sensorsChanged(),
-          /* An ExG preset derives its oversampling ratio from the RUNNING
-                   sampling rate, so the rate has to be re-applied even when its own
-                   field is untouched. */
-          samplingRateChanged:
-            exgMode !== "off" || dirtyConfigKeys.includes("samplingRateHz"),
+          samplingRateChanged: dirtyConfigKeys.includes("samplingRateHz"),
         });
       }
 
@@ -5263,9 +5507,18 @@
             `  • Enabled sensors: ${hexMask(baselineSensors)} → ${hexMask(sensorsFromImage())}`,
           );
         }
-        if (exgMode !== "off") {
-          const label = EXG_MODES.find((m) => m.id === exgMode)?.label;
-          lines.push(`  • ExG mode: ${label}`);
+        /* The ExG front end in words, ahead of the raw banks and bitmap above
+                 it say the same thing in bytes. */
+        const exgWas = deviceImage ? exgStateFrom(deviceImage) : null;
+        const exgNow = exgStateFrom();
+        if (exgWas && exgNow) {
+          const was = describeExgState(exgWas);
+          const now = describeExgState(exgNow);
+          if (was !== now) {
+            lines.unshift(`  • ExG: ${was} → ${now}`);
+          } else if (exgBanksChanged()) {
+            lines.unshift(`  • ExG: ${now}, advanced settings changed`);
+          }
         }
         return lines;
       }
@@ -5491,15 +5744,22 @@
               return true;
 
             case "exgMode": {
-              const method = EXG_MODES.find((m) => m.id === exgMode)?.method;
-              if (!method || typeof client[method] !== "function") {
+              /* The banks the image now holds, written to the chips with
+                       SET_EXG_REGS and read back (GET_EXG_REGS on the web SDK; on
+                       host-core, the configuration). The image write above has
+                       already stored them; this is what makes the client
+                       calibrate the next stream at their gain. */
+              if (typeof client?.writeExgConfig !== "function") {
                 log.warn(
-                  `this SDK build has no ${method ?? "ExG"} helper — the stored image still carries the setting, so it takes effect on the next reboot`,
+                  "this client cannot write the ExG registers on their own — the stored image carries them, and the chips take them when the sensor next starts sensing",
                 );
                 return true;
               }
-              await withDevice(`install the ExG registers (${exgMode})`, () =>
-                client[method](),
+              const banks = exgBanksFrom();
+              if (!banks) return true;
+              await withDevice(
+                `write the ExG registers (${describeExgState(exgStateFrom())})`,
+                () => client.writeExgConfig(banks.exg1, banks.exg2),
               );
               return true;
             }
@@ -5601,7 +5861,18 @@
       // Streaming, plotting and recording
       // =====================================================================
 
-      const plot = createStreamPlot($("plots"), { windowSec: 10, maxFps: 30 });
+      /* ExG traces carry the names of the mode the sensor holds (DEV-1651):
+               ECG LL-RA rather than Exg1_CH1_24Bit, and no trace for the channel
+               ECG leaves unused. The recording keeps the SDK's column names. */
+      const plot = createStreamPlot($("plots"), {
+        windowSec: 10,
+        maxFps: 30,
+        traceLabel: (name) =>
+          exgTraceLabel(
+            deviceImage ? exgStateFrom(deviceImage)?.preset : null,
+            name,
+          ),
+      });
       const stats = createStreamStats($("stats"), { windowMillis: 2000 });
       /* The sensor's button and TTL records (DEV-971): live from a firmware
                that has the event channel, or from an event file opened from disk. */
@@ -8633,9 +8904,7 @@
       $("btnDiscard").addEventListener("click", () => {
         form?.revert();
         if (deviceImage) form?.getImage().set(deviceImage);
-        exgMode = "off";
-        const select = $("exgMode");
-        if (select) select.value = "off";
+        exgRateSeenHz = null;
         form?.setImage(form.getImage());
         form?.captureBaseline();
         afterImageEdit();
@@ -8714,8 +8983,10 @@
         }
         /* Loaded as an EDIT, not as a new reference: `deviceImage` still holds
                  what the sensor gave us, so the hex view highlights every byte that
-                 differs and Apply still knows which live setters to replay. */
+                 differs and Apply still knows which live setters to replay. A
+                 loaded image's ExG data rate is taken as it is, not re-derived. */
         form.setImage(bytes);
+        exgRateSeenHz = null;
         afterImageEdit();
         const n = dirtyCount();
         log.log(

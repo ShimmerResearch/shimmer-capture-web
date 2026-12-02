@@ -6,7 +6,7 @@
  *         [--json out.json] [--crc 0|1|2]
  *
  * Serve this folder first (`npx http-server . -p 8162 -c-1`), with
- * `vendor/logandstream/` synced (sync-host-core.ps1).
+ * `vendor/host-core/` synced (sync-host-core.ps1).
  *
  * Headless Chrome on Windows has Web Bluetooth and the PC's adapter. Web
  * Bluetooth connects only once a person picks the device in Chrome's chooser,
