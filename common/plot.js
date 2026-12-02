@@ -200,6 +200,11 @@ function cssVar(node, name, fallback) {
  *   {@link SHIMMER_TRACE_PALETTE}
  * @param {number} [opts.rateHz] expected sample rate, used to size the rings.
  *   `setSchema(fields, rateHz)` overrides it once the real rate is known.
+ * @param {(name: string) => string|null} [opts.traceLabel] the legend name for
+ *   a signal, asked once per `setSchema`, or null to leave the signal out of
+ *   the plot. The ExG channels use it to carry their mode's names (ECG LL-RA
+ *   rather than Exg1_CH1_24Bit). Only the legend changes: a recording keeps the
+ *   signal's own name.
  * @returns {{
  *   setSchema: (fields: unknown[], rateHz?: number) => void,
  *   push: (oc: {fields: {name: string, value: number, kind: string|null}[]}, tSec: number) => void,
@@ -235,6 +240,17 @@ export function createStreamPlot(host, opts = {}) {
   let xIsUnix = false;
   let paused = false;
   let destroyed = false;
+
+  /** The legend name for a signal, or null to leave it out (opts.traceLabel). */
+  function traceLabelFor(name) {
+    if (typeof opts.traceLabel !== "function") return name;
+    try {
+      const label = opts.traceLabel(name);
+      return label === undefined ? name : label;
+    } catch {
+      return name;
+    }
+  }
 
   const grid = document.createElement("div");
   grid.className = "plot-panels";
@@ -518,9 +534,10 @@ export function createStreamPlot(host, opts = {}) {
       /* The unit belongs in the legend as well as on the axis: a panel can
          hold two traces the device reports in different units, and then the
          axis has to stay blank. */
+      const name = s.label ?? s.name;
       s.dataset.label = s.kind
-        ? `${s.name} (${s.kind}${unit ? `, ${axisUnitLabel(unit)}` : ""})`
-        : s.name;
+        ? `${name} (${s.kind}${unit ? `, ${axisUnitLabel(unit)}` : ""})`
+        : name;
     });
 
     /* One axis title per panel, and only when every trace on it agrees — which
@@ -570,6 +587,7 @@ export function createStreamPlot(host, opts = {}) {
     for (const f of fields ?? []) {
       const name = typeof f === "string" ? f : f?.name;
       if (!name || NOT_A_TRACE.has(name) || CSV_ONLY.has(name)) continue;
+      if (traceLabelFor(name) === null) continue;
       const kind = typeof f === "string" ? null : (f?.kind ?? null);
       const entry = byName.get(name) ?? { units: new Map(), kinds: new Set() };
       /* Per KIND, because they differ: a raw field is counts and a calibrated
@@ -618,6 +636,7 @@ export function createStreamPlot(host, opts = {}) {
         panel.chart.data.datasets.push(dataset);
         series.push({
           name,
+          label: traceLabelFor(name) ?? name,
           group: def.id,
           units: entry.units,
           kinds: entry.kinds,
