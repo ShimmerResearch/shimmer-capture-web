@@ -1695,7 +1695,7 @@
         location.hostname,
       );
       const missingWhy = localServer
-        ? "its build isn't in vendor/logandstream/ (run sync-host-core.ps1)"
+        ? "its build isn't in vendor/host-core/ (run sync-host-core.ps1)"
         : "this page doesn't carry its build until shimmer-host-core is public";
       if (engineChoice.ignored !== null) {
         log.warn(

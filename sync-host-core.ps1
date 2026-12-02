@@ -7,12 +7,12 @@ param(
 )
 
 # DEV-1602: copies shimmer-host-core's TypeScript binding and its core, built as
-# WebAssembly, into vendor/logandstream/, which the page runs on with
+# WebAssembly, into vendor/host-core/, which the page runs on with
 # ?engine=core (DEFAULT_ENGINE in common/host-core/load.js says which engine a
 # page with no choice gets). source.json beside it records the version, ABI and
 # commit the page shows in its header (DEV-1647).
 #
-# vendor/logandstream/ is git-ignored, and must stay so: shimmer-host-core is
+# vendor/host-core/ is git-ignored, and must stay so: shimmer-host-core is
 # private, this repository is public, and GitHub Pages serves this repository's
 # main. Its build must not enter this repository's history until the decision
 # to publish the library is made.
@@ -51,11 +51,11 @@ if ($Build) {
 }
 
 $dist = Join-Path $binding "dist"
-$wasm = Join-Path $hostCore "target\wasm32-unknown-unknown\release\shimmer_logandstream.wasm"
+$wasm = Join-Path $hostCore "target\wasm32-unknown-unknown\release\shimmer_host_core.wasm"
 if (-not (Test-Path (Join-Path $dist "index.js"))) { throw "No binding build at $dist (run with -Build)" }
 if (-not (Test-Path $wasm)) { throw "No WebAssembly build at $wasm (run with -Build)" }
 
-$dest = Join-Path $repoRoot "vendor\logandstream"
+$dest = Join-Path $repoRoot "vendor\host-core"
 if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
 New-Item -ItemType Directory -Path $dest -Force | Out-Null
 Copy-Item (Join-Path $dist "*.js") $dest
@@ -83,5 +83,5 @@ $json = $source | ConvertTo-Json
 [IO.File]::WriteAllText((Join-Path $dest "source.json"), $json, (New-Object System.Text.UTF8Encoding $false))
 
 $files = (Get-ChildItem $dest).Count
-$kib = [math]::Round((Get-Item (Join-Path $dest "shimmer_logandstream.wasm")).Length / 1KB)
-Write-Host "vendor/logandstream: $files files from shimmer-host-core $version (ABI $abi) at $($commit.Substring(0, 7))$(if ($dirty) { ' (dirty)' }), WebAssembly $kib KiB"
+$kib = [math]::Round((Get-Item (Join-Path $dest "shimmer_host_core.wasm")).Length / 1KB)
+Write-Host "vendor/host-core: $files files from shimmer-host-core $version (ABI $abi) at $($commit.Substring(0, 7))$(if ($dirty) { ' (dirty)' }), WebAssembly $kib KiB"
