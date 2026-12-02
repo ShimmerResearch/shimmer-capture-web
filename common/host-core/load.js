@@ -8,18 +8,18 @@
  * `?engine=core` overrides it, and so does `?engine-sdk` or `?engine-core`.
  *
  * The library is loaded on demand, so a page on the web SDK never fetches it.
- * Its build lives in `vendor/logandstream/`, which `sync-host-core.ps1` fills
+ * Its build lives in `vendor/host-core/`, which `sync-host-core.ps1` fills
  * from a shimmer-host-core checkout. A library that won't load leaves the page
  * on the web SDK, saying so, and a build that isn't on the server at all
  * (`HostCoreMissingError`) is told apart from one that failed.
  */
 
-const VENDOR = new URL("../../vendor/logandstream/", import.meta.url);
+const VENDOR = new URL("../../vendor/host-core/", import.meta.url);
 
 /** The engine a page gets when neither the URL nor a standing choice names
  * one: "core" (shimmer-host-core) or "sdk" (the web SDK).
  *
- * The web SDK for now. The library's build (`vendor/logandstream/`) is
+ * The web SDK for now. The library's build (`vendor/host-core/`) is
  * git-ignored while shimmer-host-core is private, so the published page has
  * no host-core to run. This becomes "core" in the commit that adds that build
  * (DEV-1647), together with verify.mjs's default-engine check. */
@@ -187,7 +187,7 @@ export function hostCoreVersion(hostCore) {
 }
 
 /**
- * The library's build isn't on this server: `vendor/logandstream/` answers
+ * The library's build isn't on this server: `vendor/host-core/` answers
  * 404. Not a fault in the library. The published page doesn't carry the build
  * until shimmer-host-core is public, and a local checkout has it only after
  * `sync-host-core.ps1`.
@@ -195,7 +195,7 @@ export function hostCoreVersion(hostCore) {
 export class HostCoreMissingError extends Error {
   constructor() {
     super(
-      "shimmer-host-core's build isn't on this server (vendor/logandstream/)",
+      "shimmer-host-core's build isn't on this server (vendor/host-core/)",
     );
     this.name = "HostCoreMissingError";
   }
@@ -242,10 +242,10 @@ export function loadHostCore() {
       import(new URL("wasm.js", VENDOR).href),
       import(new URL("web.js", VENDOR).href),
     ]);
-    const res = await fetch(new URL("shimmer_logandstream.wasm", VENDOR));
+    const res = await fetch(new URL("shimmer_host_core.wasm", VENDOR));
     if (!res.ok) {
       throw new Error(
-        `vendor/logandstream/shimmer_logandstream.wasm: HTTP ${res.status} — run sync-host-core.ps1 first`,
+        `vendor/host-core/shimmer_host_core.wasm: HTTP ${res.status} — run sync-host-core.ps1 first`,
       );
     }
     const bytes = await res.arrayBuffer();

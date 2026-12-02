@@ -3,7 +3,7 @@
  *
  *     node common/dev/engine-bench.mjs [--frames 60000] [--json out.json]
  *
- * Needs `vendor/logandstream/` (sync-host-core.ps1). Each engine connects to
+ * Needs `vendor/host-core/` (sync-host-core.ps1). Each engine connects to
  * the page's own mock sensor (common/dev/mock-shimmer3r.js) the way the page
  * connects it, the mock's own stream timer is held, and then the same data
  * packets are delivered to both through the transport's notify path, the path
@@ -53,10 +53,10 @@ const { HostCoreShimmerClient } = await import(
   pathUrl("common/host-core/client.js")
 );
 const { createEngineMeter } = await import(pathUrl("common/engine-meter.js"));
-const api = await import(pathUrl("vendor/logandstream/index.js"));
-const { loadWasm } = await import(pathUrl("vendor/logandstream/wasm.js"));
+const api = await import(pathUrl("vendor/host-core/index.js"));
+const { loadWasm } = await import(pathUrl("vendor/host-core/wasm.js"));
 const wasmBytes = await readFile(
-  path.join(root, "vendor/logandstream/shimmer_logandstream.wasm"),
+  path.join(root, "vendor/host-core/shimmer_host_core.wasm"),
 );
 const t0 = performance.now();
 const lib = await loadWasm(wasmBytes);
@@ -64,7 +64,7 @@ const wasmLoadMs = performance.now() - t0;
 let source = null;
 try {
   source = JSON.parse(
-    await readFile(path.join(root, "vendor/logandstream/source.json"), "utf8"),
+    await readFile(path.join(root, "vendor/host-core/source.json"), "utf8"),
   );
 } catch {}
 const core = { lib, api };

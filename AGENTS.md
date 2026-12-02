@@ -48,17 +48,17 @@ its `DockSession`, and anything they cannot do throws a `HostCoreGapError` that
 `window.__hostCoreGaps()` counts.
 
 The header's engine pill shows the library's version and ABI version, read from
-the library, and the commit from `vendor/logandstream/source.json`. Clicking it
+the library, and the commit from `vendor/host-core/source.json`. Clicking it
 reloads the page on the other engine.
 
 ```
 ./sync-host-core.ps1 -HostCorePath C:\dev\shimmer-host-core -Build
 ```
 
-That fills `vendor/logandstream/`, which git ignores and **must stay ignored**:
+That fills `vendor/host-core/`, which git ignores and **must stay ignored**:
 shimmer-host-core is private, this repository is public, and Pages serves `main`.
 The adapter itself carries none of the library and may be pushed. Without
-`vendor/logandstream/`, `?engine=core` falls back to the web SDK, marks the engine
+`vendor/host-core/`, `?engine=core` falls back to the web SDK, marks the engine
 pill and logs why. Once shimmer-host-core is public, its build is committed here as
 the web SDK's is, and the default switches to host-core in the same commit.
 
@@ -73,7 +73,7 @@ Where the engines differ by design, the library's behaviour is not a gap:
 `verify.mjs` runs on the engine `VERIFY_ENGINE` names (`sdk`, the default, or
 `core`), never on the page's default, and stops if the page isn't on it: a page
 that fell back to the web SDK must not pass as host-core. CI runs `sdk` only until
-`vendor/logandstream/` is committed.
+`vendor/host-core/` is committed.
 
 - `?engine=core` or `?engine=sdk` (or `?engine-core`, `?engine-sdk`) picks one for
   one load. `hostCoreAvailable()` asks the server for the build with one HEAD

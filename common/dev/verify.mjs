@@ -147,7 +147,7 @@ const CRC_MODE = process.env.VERIFY_CRC ?? "2";
    every goto below gets it without each URL carrying it; and the pass checks
    the page is really on that engine, because the page falls back to the web
    SDK when the library won't load, and a fallback must not pass as host-core.
-   "core" needs vendor/logandstream/ (sync-host-core.ps1). */
+   "core" needs vendor/host-core/ (sync-host-core.ps1). */
 const ENGINE = process.env.VERIFY_ENGINE ?? "sdk";
 if (ENGINE !== "sdk" && ENGINE !== "core") {
   throw new Error(`VERIFY_ENGINE must be "sdk" or "core", not "${ENGINE}"`);
@@ -271,7 +271,7 @@ await goto(`${BASE}?mock=1`);
     console.log(
       `\nThe page is not on the ${ENGINE} engine, so nothing below would test it.` +
         (ENGINE === "core"
-          ? " Is vendor/logandstream/ there (sync-host-core.ps1)?"
+          ? " Is vendor/host-core/ there (sync-host-core.ps1)?"
           : ""),
     );
     ws.close();
@@ -398,7 +398,7 @@ const EXPECTED_DEFAULT = "sdk";
 
 /* Where host-core's build isn't on the server, as on the published page
    until shimmer-host-core is public (DEV-1647). A script that runs before
-   the page answers 404 for vendor/logandstream/, so this holds wherever the
+   the page answers 404 for vendor/host-core/, so this holds wherever the
    pass runs, CI included, and no real 404 reaches the console check. */
 {
   const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", {
@@ -406,7 +406,7 @@ const EXPECTED_DEFAULT = "sdk";
       const real = window.fetch;
       window.fetch = function (input, init) {
         const url = String(input && input.url ? input.url : input);
-        if (url.includes('/vendor/logandstream/'))
+        if (url.includes('/vendor/host-core/'))
           return Promise.resolve(new Response(null, { status: 404 }));
         return real.apply(this, arguments);
       };
