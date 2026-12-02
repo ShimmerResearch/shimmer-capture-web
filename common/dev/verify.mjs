@@ -6871,9 +6871,9 @@ check(
 );
 
 // ---- gating: a board that cannot carry a sensor
-await goto(`${BASE}?mock=1&srBoard=37-1-0`);
+await goto(`${BASE}?mock=1&srBoard=47-1-0`);
 check(
-  "connect an ECG/EMG board for the gating pass",
+  "connect an ECG/EMG board (SR47) for the gating pass",
   (await evaluate(CONNECT)) === "connected via mock",
 );
 const gated = await evaluate(`${RULES}
@@ -6886,12 +6886,12 @@ const gated = await evaluate(`${RULES}
 `);
 check(
   "a sensor this board cannot have is greyed out, with the board named",
-  gated.gsr.disabled && /SR37|ECG\/EMG/.test(gated.gsr.title),
+  gated.gsr.disabled && /SR47/.test(gated.gsr.title),
   gated.gsr.title.slice(0, 130),
 );
 check(
   "and the ExG control this board CAN carry stays live",
-  /* An SR37 is an ExG board, so the ExG control must NOT be gated — and the
+  /* An SR47 is an ExG board, so the ExG control must NOT be gated — and the
      `disabled === false` half of that is a control's default, true of a page
      with no gating at all. Paired with the GSR box above, which this same
      board must gate, the two together can only both hold if the gating ran
@@ -6900,10 +6900,8 @@ check(
   `exgMode disabled=${gated.exgMode}, GSR disabled=${gated.gsr.disabled}`,
 );
 check(
-  "but Respiration is refused on an SR37, which has no respiration circuit, and says it needs the SR47",
-  /* The Java driver offers it on the ExG-unified board only
-     (listOfCompatibleVersionInfoExgRespiration). */
-  gated.respiration.disabled && /SR47/.test(gated.respiration.title),
+  "and Respiration is offered too: the SR47 has the respiration circuit",
+  gated.respiration.disabled === false,
   `disabled=${gated.respiration.disabled}: ${gated.respiration.title}`,
 );
 check(
@@ -6912,6 +6910,32 @@ check(
      would stream nothing whatever board is fitted. */
   gated.bridge.disabled && /Shimmer3R/.test(gated.bridge.title),
   gated.bridge.title.slice(0, 130),
+);
+
+await goto(`${BASE}?mock=1&srBoard=37-1-0`);
+check(
+  "connect a Shimmer3's ECG/EMG board (SR37) on a Shimmer3R",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const sr37 = await evaluate(`
+  const mode = (id) => { const x = document.getElementById('exgMode-' + id);
+    return { disabled: x.disabled, title: x.closest('label')?.title ?? '' }; };
+  return { ecg: mode('ecg'), respiration: mode('respiration') };
+`);
+check(
+  "a Shimmer3R refuses ExG on an SR37: only the SR47 carries it there",
+  /* As the Java driver has it (DEV-1654, shimmer-web-sdk #269):
+     listOfCompatibleVersionInfoExgGeneral takes only the SR47 on a
+     Shimmer3R, while a Shimmer3 keeps SR37 or SR47. */
+  sr37.ecg.disabled === true,
+  `ECG disabled=${sr37.ecg.disabled}: ${sr37.ecg.title}`,
+);
+check(
+  "and Respiration is refused on an SR37, which has no respiration circuit, and says it needs the SR47",
+  /* The Java driver offers it on the ExG-unified board only
+     (listOfCompatibleVersionInfoExgRespiration). */
+  sr37.respiration.disabled && /SR47/.test(sr37.respiration.title),
+  `disabled=${sr37.respiration.disabled}: ${sr37.respiration.title}`,
 );
 
 await goto(`${BASE}?mock=1&srBoard=none`);
