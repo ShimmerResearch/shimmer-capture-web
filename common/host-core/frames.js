@@ -89,6 +89,15 @@ const NAME_MAP = new Map([
   ["EMG_CH2_24BIT", "Exg1_CH2_24Bit"],
   ["EMG_CH1_16BIT", "Exg1_CH1_16Bit"],
   ["EMG_CH2_16BIT", "Exg1_CH2_16Bit"],
+  // The ExG test signal (DEV-1651), by chip and channel.
+  ["Test_CHIP1_CH1_24BIT", "Exg1_CH1_24Bit"],
+  ["Test_CHIP1_CH2_24BIT", "Exg1_CH2_24Bit"],
+  ["Test_CHIP2_CH1_24BIT", "Exg2_CH1_24Bit"],
+  ["Test_CHIP2_CH2_24BIT", "Exg2_CH2_24Bit"],
+  ["Test_CHIP1_CH1_16BIT", "Exg1_CH1_16Bit"],
+  ["Test_CHIP1_CH2_16BIT", "Exg1_CH2_16Bit"],
+  ["Test_CHIP2_CH1_16BIT", "Exg2_CH1_16Bit"],
+  ["Test_CHIP2_CH2_16BIT", "Exg2_CH2_16Bit"],
 ]);
 
 /** GSR is one channel on the wire and three calibrated fields in the web SDK. */
@@ -118,6 +127,10 @@ const HOST_SIDE = new Set([
   "System_Timestamp_Plot",
   "System_Timestamp_Plot_Zeroed",
   "Event_Marker",
+  /* ECG LL-LA, the difference of chip 1's two leads, which the Java driver
+     derives on the host in ECG and respiration (DEV-1651). */
+  "ECG_LL-LA_24BIT",
+  "ECG_LL-LA_16BIT",
 ]);
 
 const UNIT_MAP = new Map([["Ticks", "ticks"]]);
