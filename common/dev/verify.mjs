@@ -256,6 +256,10 @@ await evaluate(
       or a button held for the read. Its own section near the end turns it
       back on, at a test interval. */
    try { localStorage.setItem('shimmerCaptureBatteryRefresh', 'off'); } catch {}
+   /* Every plot panel on one shared y-axis, as a first visit has them: a
+      panel left split by a previous run has no single axis title to check
+      (DEV-1669). */
+   try { localStorage.removeItem('shimmerCapture.plotLayout'); } catch {}
    try { localStorage.setItem('shimmerCapture.engine', '${ENGINE}'); } catch {}
    return 1;`,
 );
@@ -1554,6 +1558,83 @@ check(
   "only the Bluetooth stop button is live while streaming without SD",
   stream.btStop && !stream.sdStop,
 );
+
+// ---- the layout toggle (DEV-1669): a multi-trace panel's traces on one
+// shared y-axis, or a lane each on its own, from an icon at its top right
+const SHARED_AXIS = "Show all signals on one shared y-axis";
+const OWN_AXIS = "Show each signal on its own y-axis";
+const layout = await evaluate(`
+  const info = (p) => {
+    const ch = Chart.getChart(p.querySelector('canvas'));
+    const b = p.querySelector('.plot-layout-toggle');
+    return { title: ch.options.plugins.title.text, traces: ch.data.datasets.length,
+      toggle: b ? { title: b.title, name: b.getAttribute('aria-label'),
+                    icon: !!b.querySelector('svg') } : null,
+      axes: ch.data.datasets.map((d) => d.yAxisID ?? 'y'),
+      tops: ch.data.datasets.map((d) => Math.round(ch.scales[d.yAxisID ?? 'y'].top)),
+      ranges: ch.data.datasets.map((d) => {
+        const s = ch.options.scales[d.yAxisID ?? 'y'];
+        return Number.isFinite(s.min) && Number.isFinite(s.max) && s.max > s.min;
+      }),
+      stacked: !!ch.options.scales.y.stack,
+      height: Math.round(p.getBoundingClientRect().height) };
+  };
+  const panels = [...document.querySelectorAll('.plot-panel')];
+  const before = panels.map(info);
+  const accel = panels.find((p) => info(p).title === 'Low-noise accelerometer');
+  const click = async () => {
+    accel.querySelector('.plot-layout-toggle').click();
+    await new Promise(r => setTimeout(r, 400));
+  };
+  await click();
+  const split = info(accel);
+  const stored = localStorage.getItem('shimmerCapture.plotLayout');
+  await click();
+  return { before, split, stored, back: info(accel),
+    storedBack: localStorage.getItem('shimmerCapture.plotLayout') };
+`);
+{
+  const accelBefore = layout.before.find(
+    (p) => p.title === "Low-noise accelerometer",
+  );
+  check(
+    "every panel with more than one trace has a layout toggle saying what it does, and no other (DEV-1669)",
+    layout.before.every((p) => p.traces > 1 === !!p.toggle) &&
+      layout.before
+        .filter((p) => p.toggle)
+        .every(
+          (p) =>
+            p.toggle.title === OWN_AXIS &&
+            p.toggle.name === OWN_AXIS &&
+            p.toggle.icon,
+        ) &&
+      !!accelBefore?.toggle,
+    layout.before
+      .map((p) => `${p.title}: ${p.traces}, ${p.toggle?.title ?? "no toggle"}`)
+      .join("; "),
+  );
+  check(
+    "a click gives each trace a lane and a y-axis of its own, top to bottom in legend order (DEV-1669)",
+    layout.split.stacked &&
+      new Set(layout.split.axes).size === layout.split.traces &&
+      layout.split.tops.every((t, i, a) => i === 0 || t > a[i - 1]) &&
+      layout.split.ranges.every(Boolean) &&
+      layout.split.height > accelBefore.height &&
+      layout.split.toggle.title === SHARED_AXIS &&
+      layout.split.toggle.name === SHARED_AXIS &&
+      JSON.parse(layout.stored ?? "{}").LN_ACCEL === "split",
+    JSON.stringify({ split: layout.split, stored: layout.stored }),
+  );
+  check(
+    "and a second click puts them back on one shared axis, remembered too (DEV-1669)",
+    !layout.back.stacked &&
+      layout.back.axes.every((a) => a === "y") &&
+      layout.back.height === accelBefore.height &&
+      layout.back.toggle.title === OWN_AXIS &&
+      JSON.parse(layout.storedBack ?? "{}").LN_ACCEL === "overlay",
+    JSON.stringify({ back: layout.back, stored: layout.storedBack }),
+  );
+}
 
 // ---- the SD tab is refused while the sensor is sensing
 const sdWhileStreaming = await evaluate(`
