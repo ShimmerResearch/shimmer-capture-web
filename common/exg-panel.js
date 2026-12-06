@@ -3,12 +3,13 @@
  * (DEV-1651): the ADS1292R front end on an ExG board, configured the way
  * Consensys's ECG/EMG tile and its advanced panel configure it.
  *
- * Consensys offers four modes (ECG, EMG, ExG Test and Respiration, the last on
- * the SR47 ExG-unified board only), a gain for all four channels, a resolution,
- * and behind its (A) button the reference electrode, lead-off detection and the
- * respiration detection settings. It shows what the sensor already holds. This
- * module is that, drawn as a radio row of mode tiles, two selects and an
- * Advanced disclosure.
+ * Consensys offers six modes (ECG, EMG, ExG Test, Custom, Respiration, the last
+ * on the SR47 ExG-unified board only, and Three Unipolar Inputs), a gain for all
+ * four channels, a resolution, and behind its (A) button the reference
+ * electrode, lead-off detection and the respiration detection settings. It shows
+ * what the sensor already holds. This module is that, drawn as a radio row of
+ * mode tiles, two selects and an Advanced disclosure. Custom is shown only while
+ * the sensor holds it (DEV-1683 left it so).
  *
  * Nothing here holds ExG state of its own. The two register banks and the
  * sensor bitmap in the page's working image ARE the ExG configuration, so
@@ -30,6 +31,8 @@
  *     (gain and resolution only for the test signal)
  *   - respiration needs the SR47   : Configuration.Shimmer3.CompatibilityInfoForMaps
  *     .listOfCompatibleVersionInfoExgRespiration
+ *   - the tile order               : Configuration.Shimmer3.mSensorGroupingMapRef,
+ *     LABEL_SENSOR_TILE.EXG (ECG, EMG, test, custom, respiration, three unipolar)
  */
 
 import * as sdk from "../vendor/shimmer-web-sdk.esm.js";
@@ -54,6 +57,11 @@ export const EXG_PANEL_MODES = Object.freeze([
   { id: "emg", label: "EMG", hint: "Two channels" },
   { id: "test-signal", label: "ExG Test", hint: "1 Hz square wave" },
   { id: "respiration", label: "Respiration", hint: "ECG leads + RESP" },
+  {
+    id: "three-unipolar",
+    label: "Three Unipolar Inputs",
+    hint: "Three channels, one reference",
+  },
 ]);
 
 /** What each mode streams, for the line under the tiles. */
@@ -68,7 +76,7 @@ const MODE_STREAMS = Object.freeze({
   custom:
     "The registers match no preset. Pick a mode to replace them with that mode's defaults, or edit the raw banks in the ExG group.",
   "three-unipolar":
-    "Three unipolar inputs: set up elsewhere. Pick a mode to replace it with that mode's defaults.",
+    "Streams three unipolar inputs against one reference: ExG1 CH1 and CH2 from chip 1, and ExG2 CH2 from chip 2. Chip 2's CH1 is shorted and not streamed.",
 });
 
 /** The four per-channel gain knobs, which the one Gain control sets together. */
@@ -95,12 +103,10 @@ const ADVANCED_BY_MODE = Object.freeze({
     "respirationPhase",
   ],
   custom: ["referenceElectrode", ...LEAD_OFF_KNOBS],
-  /* No lead-off here. With three unipolar inputs the Java driver leaves chip
-     1's CH1 negative input out of lead-off sensing, and shimmer-host-core does
-     too (exg.rs, set_lead_off_detection); the web SDK's knob does not yet
-     (DEV-1635's follow-up), so offering it would write a bank the two disagree
-     about. */
-  "three-unipolar": ["referenceElectrode"],
+  /* Lead-off as the Java driver sets it here: chip 1's CH1 negative input, which
+     is RLDIN, is left unsensed (the web SDK from 0.5.42, DEV-1654, and
+     shimmer-host-core's set_lead_off_detection). */
+  "three-unipolar": ["referenceElectrode", ...LEAD_OFF_KNOBS],
   "test-signal": [],
   off: [],
 });
@@ -158,11 +164,8 @@ export function gainOptionsAscending() {
 export function readExgState({ exg1, exg2, enabledSensors }) {
   const banks = { exg1: Uint8Array.from(exg1), exg2: Uint8Array.from(exg2) };
   const mask = enabledSensors >>> 0;
-  let preset = sdk.detectExgPreset(banks.exg1, banks.exg2, mask);
-  if (preset === "custom" && typeof sdk.detectExgReferenceMode === "function") {
-    const ref = sdk.detectExgReferenceMode(banks.exg1, banks.exg2, mask);
-    if (ref === "three-unipolar") preset = "three-unipolar";
-  }
+  // Three unipolar inputs are a preset of their own from SDK 0.5.43.
+  const preset = sdk.detectExgPreset(banks.exg1, banks.exg2, mask);
   const knobs = sdk.readExgKnobs(banks);
   const gains = GAIN_KNOBS.map((k) => knobs[k]);
   return {
@@ -231,15 +234,15 @@ export function describeExgState(state) {
 /** @param {string} preset */
 export function modeLabel(preset) {
   if (preset === "custom") return "Custom registers";
-  if (preset === "three-unipolar") return "Three unipolar inputs";
   return EXG_PANEL_MODES.find((m) => m.id === preset)?.label ?? preset;
 }
 
 /**
  * What each mode calls its four channels, as the Java driver names them
  * (SensorEXG.ObjectClusterSensorName; shimmer-host-core's `exg_channel_names`
- * agrees). `null` is a channel that mode does not decode: in ECG, chip 2's
- * first channel carries nothing, and neither Consensys nor the library plots it.
+ * agrees). `null` is a channel that mode does not decode: in ECG and with three
+ * unipolar inputs, chip 2's first channel carries nothing, and neither
+ * Consensys nor the library plots it.
  * A channel absent from a mode's table keeps the SDK's own name.
  */
 const EXG_TRACE_NAMES = Object.freeze({
@@ -256,6 +259,12 @@ const EXG_TRACE_NAMES = Object.freeze({
     Exg2_CH2: "ECG Vx-RL",
   },
   emg: { Exg1_CH1: "EMG CH1", Exg1_CH2: "EMG CH2" },
+  "three-unipolar": {
+    Exg1_CH1: "ExG1 CH1",
+    Exg1_CH2: "ExG1 CH2",
+    Exg2_CH1: null,
+    Exg2_CH2: "ExG2 CH2",
+  },
   "test-signal": {
     Exg1_CH1: "Test chip 1 CH1",
     Exg1_CH2: "Test chip 1 CH2",

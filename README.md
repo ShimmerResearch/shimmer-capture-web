@@ -296,8 +296,8 @@ Two things the page owns rather than the schema:
   than scalar settings, so they get a checkbox grid instead of a spinner.
 - **The ExG settings** (DEV-1651). Nobody configures an ADS1292R front end by
   typing register values, so Sensor Enables has an ECG/EMG (ExG) group with
-  what Consensys's ECG/EMG tile offers: a mode (Off, ECG, EMG, ExG Test, or Respiration on an SR47
-  board), a gain for all four channels, a resolution (16- or 24-bit, 24 by
+  what Consensys's ECG/EMG tile offers: a mode (Off, ECG, EMG, ExG Test, Respiration on an SR47
+  board, or Three Unipolar Inputs, DEV-1683), a gain for all four channels, a resolution (16- or 24-bit, 24 by
   default as in Consensys), and the mode's advanced settings: reference
   electrode, lead-off detection, current and threshold, and respiration
   detection frequency and phase. Picking a mode installs that mode's default
@@ -311,8 +311,9 @@ Two things the page owns rather than the schema:
   Apply writes the image, then the banks to the chips again, so the stream is
   calibrated at the new gain. While streaming, the plot names the ExG traces by
   mode (ECG LL-RA, LA-RA, Vx-RL, Respiration; EMG CH1 and CH2; the test chips'
-  channels), and leaves out chip 2's first channel in ECG, which carries
-  nothing there. A recording keeps the SDK's column names (`Exg1_CH1_24Bit`).
+  channels; ExG1 CH1, ExG1 CH2 and ExG2 CH2 for three unipolar inputs), and
+  leaves out chip 2's first channel in ECG and with three unipolar inputs,
+  which carries nothing there. A recording keeps the SDK's column names (`Exg1_CH1_24Bit`).
 - **The sensor rules.** A Shimmer3R has more sensors than it has ADC inputs, so
   some combinations are impossible; see below.
 
