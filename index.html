@@ -3749,6 +3749,12 @@
                    sensor on a device that never said what it is. */
           generation: identifiedHardwareVersion == null ? null : generation,
           boardId: srBoard?.boardId ?? null,
+          /* The revision decides the boards the bridge amplifier and a
+                   Shimmer3R's alternative accel and mag need (SR49 from revision
+                   3; SR48-8-2 has neither alternative sensor). Unread, the rules
+                   go by the board id alone. */
+          boardRev: srBoard?.boardRev ?? null,
+          specialRev: srBoard?.specialRev ?? null,
         };
       }
 

@@ -7051,11 +7051,12 @@ check(
   `disabled=${gated.respiration.disabled}: ${gated.respiration.title}`,
 );
 check(
-  "the bridge amplifier is refused on a Shimmer3R at all",
-  /* There is no bridge-amplifier channel in the Shimmer3R packers, so the bit
-     would stream nothing whatever board is fitted. */
-  gated.bridge.disabled && /Shimmer3R/.test(gated.bridge.title),
-  gated.bridge.title.slice(0, 130),
+  "the bridge amplifier is refused on a Shimmer3R with an SR47, and says it needs an SR49 from revision 3",
+  /* As the Java driver has it (shimmer-web-sdk #274): a Shimmer3R streams the
+     bridge amplifier from an SR49 at revision 3 or later
+     (listOfCompatibleVersionInfoBrAmp), so the refusal names that board. */
+  gated.bridge.disabled && /SR49-3/.test(gated.bridge.title),
+  gated.bridge.title.slice(0, 200),
 );
 
 await goto(`${BASE}?mock=1&srBoard=37-1-0`);
@@ -7096,25 +7097,88 @@ const blankBoard = await evaluate(`${RULES}
     exgMode: document.getElementById('exgMode-ecg').disabled };
 `);
 check(
-  "a blank board carries no board sensor: GSR, ExG, the bridge and the internal ADCs are refused",
+  "a blank board carries no board sensor: GSR, ExG, the bridge, the internal ADCs and the alternative accel and mag are refused",
   /* As Consensys has it (DEV-1637): the Java driver's board is then UNKNOWN,
      which matches no sensor's list of compatible boards, so
      sensorMapCheckandCorrectHwDependencies turns all of them off, and
      shimmer-host-core does the same. The internal ADC lines are refused here,
      not only warned about: their usual warning is for a real board the table
-     does not list, which a blank page is not. Exactly these and no more, so a
-     rule that started refusing an on-board sensor shows up too. */
+     does not list, which a blank page is not. A Shimmer3R's high-g accel and
+     alternative magnetometer are on that list too: the driver offers them by
+     the boards that carry them (isShimmer3RwithHighGAccelSupport,
+     isShimmer3RwithAltMagSupport; shimmer-web-sdk #274). Exactly these and no
+     more, so a rule that started refusing an on-board sensor shows up too. */
   blankBoard.disabled.join(",") ===
     [
+      "SENSOR_ACCEL_ALT",
       "SENSOR_BRIDGE_AMP",
       "SENSOR_GSR",
       "SENSOR_INT_A0",
       "SENSOR_INT_A1",
       "SENSOR_INT_A2",
       "SENSOR_INT_A3",
+      "SENSOR_MAG_ALT",
     ].join(",") && blankBoard.exgMode === true,
   `disabled: ${blankBoard.disabled.join(", ") || "none"}; ` +
     `exgMode disabled=${blankBoard.exgMode}`,
+);
+
+/* The board's revision reaches the rules, not its id alone (shimmer-web-sdk
+   #274). By id alone every SR48 is offered a Shimmer3R's high-g accel and
+   alternative magnetometer, and every SR49 the bridge amplifier; by revision,
+   as the Java driver lists them, an SR48-8-2 has neither alternative sensor
+   and an SR49 carries the bridge on a Shimmer3R from revision 3. Each pair is
+   one board refused and one offered, so the pair can only pass if the page
+   passed the revision and the rules told the two apart. */
+const boardRules = async (srBoard) => {
+  await goto(`${BASE}?mock=1&srBoard=${srBoard}`);
+  const connected = (await evaluate(CONNECT)) === "connected via mock";
+  const boxes = await evaluate(`
+    const b = (key) => {
+      const x = document.querySelector('[data-sensor-key="' + key + '"]');
+      return x ? { disabled: x.disabled,
+        title: (x.closest('label')?.title ?? '').replace(/\\s+/g, ' ') } : null;
+    };
+    return { accelAlt: b('SENSOR_ACCEL_ALT'), magAlt: b('SENSOR_MAG_ALT'),
+      bridge: b('SENSOR_BRIDGE_AMP') };
+  `);
+  return { connected, ...boxes };
+};
+const sr4882 = await boardRules("48-8-2");
+check(
+  "an SR48-8-2 is refused the high-g accel and the alternative magnetometer, by its revision",
+  sr4882.connected &&
+    sr4882.accelAlt?.disabled === true &&
+    sr4882.magAlt?.disabled === true &&
+    /SR48-8-2/.test(sr4882.accelAlt.title) &&
+    /SR48-8-2/.test(sr4882.magAlt.title),
+  `connected=${sr4882.connected}, high-g disabled=${sr4882.accelAlt?.disabled}, ` +
+    `alt mag disabled=${sr4882.magAlt?.disabled}: ${(sr4882.accelAlt?.title ?? "").slice(0, 160)}`,
+);
+const sr4880 = await boardRules("48-8-0");
+check(
+  "and an SR48-8-0, which carries both, is offered them",
+  sr4880.connected &&
+    sr4880.accelAlt?.disabled === false &&
+    sr4880.magAlt?.disabled === false,
+  `connected=${sr4880.connected}, high-g disabled=${sr4880.accelAlt?.disabled}, ` +
+    `alt mag disabled=${sr4880.magAlt?.disabled}`,
+);
+const sr4920 = await boardRules("49-2-0");
+check(
+  "an SR49 before revision 3 is refused the bridge amplifier on a Shimmer3R, with its revision named",
+  sr4920.connected &&
+    sr4920.bridge?.disabled === true &&
+    /SR49-2-0/.test(sr4920.bridge.title),
+  `connected=${sr4920.connected}, disabled=${sr4920.bridge?.disabled}: ` +
+    (sr4920.bridge?.title ?? "").slice(0, 200),
+);
+const sr4930 = await boardRules("49-3-0");
+check(
+  "and an SR49-3 is offered it",
+  sr4930.connected && sr4930.bridge?.disabled === false,
+  `connected=${sr4930.connected}, disabled=${sr4930.bridge?.disabled}: ` +
+    (sr4930.bridge?.title ?? "").slice(0, 160),
 );
 
 // ===========================================================================
