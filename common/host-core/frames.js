@@ -369,7 +369,13 @@ export function createTimeline() {
       hostMs: arrivalMs,
       uncertaintyMs: r.uncertaintyMs,
       wrapMarginMs,
-      skewMs: unixMs - arrivalMs,
+      /* Device-minus-host as the clock read measured it: the device's clock
+         at the read less this host's at the read's midpoint, the web SDK's
+         `timelineState.skewMs` from 0.5.45. For an estimated anchor
+         `unixMs - arrivalMs` is the same figure. For an aligned one `unixMs`
+         is when the sample was taken and `arrivalMs` when it arrived, so that
+         difference would come out short by the packet's delay on the link. */
+      skewMs: r.rwcMs - r.hostMs,
     };
   }
 
