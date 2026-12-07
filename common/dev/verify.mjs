@@ -4859,7 +4859,7 @@ await goto(`${BASE}?mock=1&srBoard=47-4-0`);
 check("connect for the ExG pass", (await evaluate(CONNECT)) === "connected via mock");
 
 /* The ExG block (DEV-1651): Consensys's ECG/EMG tile, as a row of mode tiles
-   (Off, ECG, EMG, ExG Test, Respiration), a gain for all four channels, a
+   (Off, ECG, EMG, ExG Test, Respiration, Three Unipolar Inputs), a gain for all four channels, a
    resolution and the advanced settings. Every edit lands in the working image
    (both banks and the ExG bits), so what is checked after Apply is the image
    read back from the sensor, which is the same on both engines. */
@@ -4908,9 +4908,9 @@ const exgFirst = await evaluate(`${EXG}
   return view();
 `);
 check(
-  "the ExG block offers Consensys's four modes and Off, Respiration included on an SR47",
-  ["off", "ecg", "emg", "test-signal", "respiration"].every((id) =>
-    exgFirst.modes.some((m) => m.id === id && !m.disabled),
+  "the ExG block offers Consensys's five modes and Off, Respiration included on an SR47",
+  ["off", "ecg", "emg", "test-signal", "respiration", "three-unipolar"].every(
+    (id) => exgFirst.modes.some((m) => m.id === id && !m.disabled),
   ),
   JSON.stringify(
     exgFirst.modes.map((m) => `${m.id}${m.disabled ? " (disabled)" : ""}`),
@@ -5027,6 +5027,71 @@ check(
     resp.phase64 === 8 &&
     resp.refs.join(",") === "Fixed Potential",
   `${resp.knobsShown.join(",")}; phases ${resp.phase32}/${resp.phase64}; refs ${resp.refs.join(",")}`,
+);
+
+/* Three Unipolar Inputs (DEV-1683), picked from its tile: the Java driver's
+   setExgThreeUnipolarInput registers (gain 4; chip 1's channels and chip 2's
+   CH2 RLDIN to the negative input, chip 2's CH1 shorted), reference Fixed
+   Potential, and lead-off as the driver sets it in this mode, with chip 1's
+   CH1 negative input (RLDIN) left unsensed. Then a stream, which names the
+   three traces and leaves out chip 2's shorted CH1, as Consensys and
+   shimmer-host-core do. */
+const tu = await evaluate(`${EXG}
+  await choose('exgResolution', '24bit');
+  await pick('three-unipolar');
+  const picked = view();
+  const refSelect = document.getElementById('exgKnob-referenceElectrode');
+  const refs = [...refSelect.options].map(o => o.textContent);
+  const ref = refSelect.selectedOptions[0]?.textContent ?? '';
+  const knobsShown = [...document.querySelectorAll('[data-exg-knob]')]
+    .filter(w => !w.hidden).map(w => w.dataset.exgKnob);
+  await choose('exgKnob-leadOffDetection', 1);
+  await apply();
+  const readBack = view();
+  document.querySelector('.tabs [data-tab="tabStream"]').click();
+  document.getElementById('btnStreamStart').click();
+  await new Promise(r => setTimeout(r, 2500));
+  const traces = [...document.querySelectorAll('.plot-panel canvas')]
+    .map(c => Chart.getChart(c))
+    .filter(ch => ch.options.plugins.title.text === 'ExG')
+    .flatMap(ch => ch.data.datasets.map(d => d.label));
+  document.getElementById('btnStreamStop').click();
+  await new Promise(r => setTimeout(r, 1500));
+  document.querySelector('.tabs [data-tab="tabConfig"]')?.click();
+  return { picked, refs, ref, knobsShown, readBack, traces };
+`);
+check(
+  "picking Three Unipolar Inputs puts the Java driver's registers in the image, at 24-bit and gain 4",
+  /Three Unipolar Inputs, 24-bit, gain 4/.test(tu.picked.state) &&
+    tu.picked.exg1.slice(3, 5).join(" ") === "47 47" &&
+    tu.picked.exg2.slice(3, 5).join(" ") === "41 47" &&
+    /three unipolar inputs/i.test(tu.picked.streams),
+  `${tu.picked.state} | chip 1 ${tu.picked.exg1.join(" ")} | chip 2 ${tu.picked.exg2.join(" ")}`,
+);
+check(
+  "its reference starts at Fixed Potential, of the mode's two, and lead-off is offered",
+  tu.ref === "Fixed Potential" &&
+    tu.refs.join(",") === "Fixed Potential,Inverse of Ch1+Ch2" &&
+    tu.knobsShown.includes("referenceElectrode") &&
+    tu.knobsShown.includes("leadOffDetection"),
+  `ref ${tu.ref}; refs ${tu.refs.join(",")}; ${tu.knobsShown.join(",")}`,
+);
+check(
+  "after Apply the sensor holds three unipolar inputs, with lead-off leaving chip 1's CH1 negative input unsensed",
+  tu.readBack.modes.find((m) => m.checked)?.id === "three-unipolar" &&
+    tu.readBack.exg1.slice(3, 5).join(" ") === "47 47" &&
+    tu.readBack.exg2.slice(3, 5).join(" ") === "41 47" &&
+    // LOFF_SENS (index 6) bits 3-0: CH2-, CH2+, CH1-, CH1+.
+    (parseInt(tu.readBack.exg1[6], 16) & 0x0f) === 0b0101 &&
+    (parseInt(tu.readBack.exg2[6], 16) & 0x0f) === 0b0100,
+  `${tu.readBack.modes.find((m) => m.checked)?.id} | chip 1 ${tu.readBack.exg1.join(" ")} | chip 2 ${tu.readBack.exg2.join(" ")}`,
+);
+check(
+  "streaming with three unipolar inputs plots ExG1 CH1, ExG1 CH2 and ExG2 CH2, and no shorted chip 2 CH1",
+  ["ExG1 CH1", "ExG1 CH2", "ExG2 CH2"].every((n) =>
+    tu.traces.some((t) => t.startsWith(n)),
+  ) && !tu.traces.some((t) => /Exg2_CH1|ExG2 CH1/.test(t)),
+  JSON.stringify(tu.traces),
 );
 
 /* The plot names the traces as the mode does (ECG LL-RA, not Exg1_CH1_24Bit),
@@ -7001,15 +7066,16 @@ check(
 const sr37 = await evaluate(`
   const mode = (id) => { const x = document.getElementById('exgMode-' + id);
     return { disabled: x.disabled, title: x.closest('label')?.title ?? '' }; };
-  return { ecg: mode('ecg'), respiration: mode('respiration') };
+  return { ecg: mode('ecg'), respiration: mode('respiration'),
+    threeUnipolar: mode('three-unipolar') };
 `);
 check(
   "a Shimmer3R refuses ExG on an SR37: only the SR47 carries it there",
   /* As the Java driver has it (DEV-1654, shimmer-web-sdk #269):
      listOfCompatibleVersionInfoExgGeneral takes only the SR47 on a
      Shimmer3R, while a Shimmer3 keeps SR37 or SR47. */
-  sr37.ecg.disabled === true,
-  `ECG disabled=${sr37.ecg.disabled}: ${sr37.ecg.title}`,
+  sr37.ecg.disabled === true && sr37.threeUnipolar.disabled === true,
+  `ECG disabled=${sr37.ecg.disabled}, three unipolar disabled=${sr37.threeUnipolar.disabled}: ${sr37.ecg.title}`,
 );
 check(
   "and Respiration is refused on an SR37, which has no respiration circuit, and says it needs the SR47",

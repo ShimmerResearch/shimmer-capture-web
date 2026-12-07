@@ -163,6 +163,7 @@ const EXG_PRESETS = {
   emg: "emg",
   "test-signal": "exg_test",
   respiration: "exg_respiration",
+  "three-unipolar": "exg_three_unipolar",
 };
 const EXG_SENSORS = new Set([
   "ecg",
