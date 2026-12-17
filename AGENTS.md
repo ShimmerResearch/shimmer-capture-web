@@ -39,9 +39,10 @@ better habit — the same bundle is vendored into `verisense-device-console` and
 The page can run its links (BLE, Classic, USB-C and the mock) on shimmer-host-core's
 library, its TypeScript binding over the core built as WebAssembly, instead of the
 web SDK's `Shimmer3RClient` and `WiredShimmerClient`. `DEFAULT_ENGINE` in
-`common/host-core/load.js` says which engine a page opened with no choice gets. It
-is the web SDK until host-core's build is committed here, and then host-core,
-changed in that same commit together with `EXPECTED_DEFAULT` in `verify.mjs`.
+`common/host-core/load.js` says which engine a page opened with no choice gets:
+host-core, since its build was committed here, pinned by `EXPECTED_DEFAULT` in
+`verify.mjs`. `?engine=sdk` runs the web SDK's engine, and the page falls back to
+it, saying so, when the library won't load.
 `common/host-core/client.js` is the client's
 surface on the library's `ShimmerSession`, `dock-client.js` the dock client's on
 its `DockSession`, and anything they cannot do throws a `HostCoreGapError` that
@@ -55,25 +56,36 @@ reloads the page on the other engine.
 ./sync-host-core.ps1 -HostCorePath C:\dev\shimmer-host-core -Build
 ```
 
-That fills `vendor/host-core/`, which git ignores and **must stay ignored**:
-shimmer-host-core is private, this repository is public, and Pages serves `main`.
-The adapter itself carries none of the library and may be pushed. Without
-`vendor/host-core/`, `?engine=core` falls back to the web SDK, marks the engine
-pill and logs why. Once shimmer-host-core is public, its build is committed here as
-the web SDK's is, and the default switches to host-core in the same commit.
+That fills `vendor/host-core/` from a clean checkout of a commit on
+shimmer-host-core's `main`, and it is committed, as the web SDK's build is: Pages
+serves it. The script refuses a checkout with uncommitted changes, a commit that
+isn't on `main` on GitHub, or a copy of `dist/` it didn't build. `-Local` lets a
+branch or working tree through for a trial, stamped `"published": false`, which
+CI's `host-core build is from main` job refuses, so it can't land. The library's
+`LICENSE` goes with the build (its binary redistribution clause).
+
+The library has a module per product family. `load.js` imports the root, the
+Shimmer3/3R family (`logandstream.js`) and the Bluetooth module's (`if820.js`) and
+gives the adapters their names together as `api`. Events carry the C ABI's values:
+decode them with the family's `X.of(event)` (`DeviceStatus.of`, `EventRecord.of`,
+`DataRate.of`), never by reading a field the event doesn't have.
 
 Where the engines differ by design, the library's behaviour is not a gap:
 
-- Its handshake sets the device's clock to this host's time (unless the device is
-  logging), as the Java driver's does.
 - It reads the calibration dump, status and battery inside the handshake.
 - It writes a configuration as the changed pages, then reads everything back.
 - It turns an ExG sensor on only on a board that has ExG.
 
+The device's clock is not one of them: on both engines the page leaves it alone
+unless its user presses "Set device clock". The library would set it in the
+Bluetooth handshake and before every USB configuration write, as the Java driver
+and Consensys do; the adapters turn both off (`autoClock: false`,
+`setClockWithConfiguration(false)`).
+
 `verify.mjs` runs on the engine `VERIFY_ENGINE` names (`sdk`, the default, or
 `core`), never on the page's default, and stops if the page isn't on it: a page
-that fell back to the web SDK must not pass as host-core. CI runs `sdk` only until
-`vendor/host-core/` is committed.
+that fell back to the web SDK must not pass as host-core. CI runs both engines,
+each with the link CRC on and off.
 
 - `?engine=core` or `?engine=sdk` (or `?engine-core`, `?engine-sdk`) picks one for
   one load. `hostCoreAvailable()` asks the server for the build with one HEAD

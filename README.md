@@ -44,17 +44,17 @@ The SDK is vendored in `vendor/` and updated with `./sync-local-sdk.ps1` — see
 
 ## Which engine runs the page
 
-Two engines can sit under the same page. The **web SDK**'s own protocol code is
-the default. **shimmer-host-core** is Shimmer's one implementation of the
-LogAndStream protocol and device model, built as WebAssembly, and runs with
-`?engine=core` where its build is present. The published page doesn't have that
-build yet, so there `?engine=core` falls back to the web SDK; host-core becomes
-the default once its build ships with the page. Either way the web SDK still
-supplies the Web Bluetooth and Web Serial links, the configuration schema and the
-CSV recorder.
+Two engines can sit under the same page. **shimmer-host-core**, Shimmer's one
+implementation of the LogAndStream protocol and device model, built as
+WebAssembly, is the default. Its build ships with the page in
+[`vendor/host-core/`](./vendor/host-core/), under its own licence (`LICENSE`
+there). The **web SDK**'s own protocol code runs with `?engine=sdk`, and the page
+falls back to it if the library won't load. Either way the web SDK still supplies
+the Web Bluetooth and Web Serial links, the configuration schema and the CSV
+recorder.
 
 - The header says which runs: `SDK 0.5.28`, say, is the web SDK build, and the
-  pill beside it is the engine — `host-core 0.1.0 · ABI 33 · ccecefb` gives the
+  pill beside it is the engine — `host-core 0.1.0 · ABI 44 · d90ba90` gives the
   library's version, its ABI version and the commit it was built from (a `+`
   after the commit means it was built with uncommitted changes). The log
   repeats it at startup, with the branch and when it was synced.
@@ -62,8 +62,8 @@ CSV recorder.
   link). `?engine=sdk` and `?engine=core` choose in the URL, and so do
   `?engine-sdk` and `?engine-core`.
 - Before switching to host-core the pill asks the server for its build. Where
-  there is none, as on the published page for now, it says so and stays on the
-  web SDK.
+  there is none, as on a copy of the page served without `vendor/`, it says so
+  and stays on the web SDK.
 - Opened with `?engine=core` where there is no build, the page runs on the web
   SDK and the pill reads `engine web SDK · no host-core here`. If the build is
   there but won't load, the pill reads `host-core failed`. Either way the log

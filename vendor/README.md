@@ -50,3 +50,26 @@ and do not run prettier over them — they are upstream output, and
 pass, by delegating to each repository's own `sync-local-sdk.ps1`. Prefer it
 over running this repository's script alone, so the copies here, in
 `verisense-device-console` and in `webBLEDemos` cannot drift apart.
+
+# Vendored `shimmer-host-core` (`host-core/`)
+
+The library the page runs on by default (DEV-1647): the TypeScript binding of
+[`shimmer-host-core`](https://github.com/ShimmerResearch/shimmer-host-core) as
+JavaScript, a module per product family in subfolders, and the core built as
+WebAssembly (`shimmer_host_core.wasm`). `common/host-core/load.js` loads it on
+demand, so a page on `?engine=sdk` never fetches it.
+
+- `LICENSE` is the library's own licence, which travels with its build. It is
+  not this repository's (`License` at the root).
+- `source.json` stamps the library's version, ABI version and commit. The page
+  shows them in its engine pill, and CI's `host-core build is from main` job
+  checks the commit is on shimmer-host-core's `main`, from a clean checkout.
+
+Update it with `sync-host-core.ps1` from a clean checkout of host-core's `main`,
+never by hand:
+
+```powershell
+.\sync-host-core.ps1 -HostCorePath C:\dev\shimmer-host-core -Build
+```
+
+Like the web SDK's files, these are upstream output: don't edit or format them.

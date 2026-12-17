@@ -56,6 +56,12 @@ jobs:
     # The CRC-off run does not block: the shape a user is actually on is the
     # default, two bytes, and a red mark on the variant would stop a merge for
     # something the product does not do. It is here to be read.
+    #
+    # And both engines (DEV-1647): shimmer-host-core, the page's default since
+    # its build was committed in vendor/host-core/, and the web SDK's own
+    # protocol code, which ?engine=sdk still runs and which the page falls back
+    # to when the library won't load. The pass refuses to call a fallback
+    # host-core, so the host-core runs are host-core.
     name: verify (${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -66,10 +72,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crc: "2"
-            label: link CRC on
-          - crc: "0"
-            label: link CRC off
+          - engine: core
+            crc: "2"
+            label: host-core, link CRC on
+          - engine: core
+            crc: "0"
+            label: host-core, link CRC off
+          - engine: sdk
+            crc: "2"
+            label: web SDK, link CRC on
+          - engine: sdk
+            crc: "0"
+            label: web SDK, link CRC off
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -132,13 +146,45 @@ jobs:
           # laptop without editing the baseline first.
           #
           # The engine is named, not left to the page's default (DEV-1647).
-          # Only the web SDK can run here for now: shimmer-host-core's build
-          # (vendor/host-core/) is git-ignored while the library is private,
-          # and the pass refuses to call a fallback host-core. The host-core
-          # variant joins this matrix in the commit that adds that build.
-          VERIFY_ENGINE=sdk VERIFY_CRC='${{ matrix.crc }}' VERIFY_STRICT_BASELINE=1 node common/dev/verify.mjs
+          VERIFY_ENGINE='${{ matrix.engine }}' VERIFY_CRC='${{ matrix.crc }}' VERIFY_STRICT_BASELINE=1 node common/dev/verify.mjs
           status=$?
           if [ "$status" != "0" ]; then
             echo "--- chrome ---"; tail -40 "$RUNNER_TEMP/chrome.log" || true
           fi
           exit $status
+
+  host-core-build:
+    # The library's build in vendor/host-core/ is what Pages serves (DEV-1647),
+    # so it must be a clean commit on shimmer-host-core's main, as
+    # sync-host-core.ps1 stamps it, with the library's licence beside it. A
+    # -Local trial ("published": false) must not land, nor a build whose commit
+    # main doesn't hold (a branch since squash-merged, say).
+    name: host-core build is from main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check vendor/host-core/source.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir=vendor/host-core
+          for f in source.json LICENSE index.js logandstream.js if820.js shimmer_host_core.wasm; do
+            test -f "$dir/$f" || { echo "::error::$dir/$f is missing: re-run sync-host-core.ps1"; exit 1; }
+          done
+          commit=$(jq -r .commit "$dir/source.json")
+          dirty=$(jq -r .dirty "$dir/source.json")
+          published=$(jq -r .published "$dir/source.json")
+          if [ "$dirty" != "false" ] || [ "$published" != "true" ]; then
+            echo "::error::$dir/source.json says dirty=$dirty, published=$published: sync from a clean checkout of host-core's main, without -Local"
+            exit 1
+          fi
+          # main is ahead of, or the same as, the commit when main holds it.
+          status=$(gh api "repos/ShimmerResearch/shimmer-host-core/compare/$commit...main" --jq .status)
+          case "$status" in
+            ahead|identical) echo "shimmer-host-core $commit is on main ($status)" ;;
+            *) echo "::error::shimmer-host-core $commit is not on main (compare says $status)"; exit 1 ;;
+          esac

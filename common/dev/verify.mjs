@@ -290,9 +290,9 @@ await goto(`${BASE}?mock=1`);
    choice, then DEFAULT_ENGINE.
 
    EXPECTED_DEFAULT is the policy, pinned here so that the default changes
-   only on purpose: the web SDK until host-core's build is committed beside
-   the page, then host-core, in that same commit (DEV-1647). */
-const EXPECTED_DEFAULT = "sdk";
+   only on purpose: host-core, since its build was committed beside the page
+   (DEV-1647; the web SDK before). */
+const EXPECTED_DEFAULT = "core";
 {
   const pill = await evaluate(`
     const p = document.getElementById('enginePill');
@@ -339,7 +339,7 @@ const EXPECTED_DEFAULT = "sdk";
       out.keyed = [m.chooseEngine('?engine-core'), m.chooseEngine('?mock=1&engine-sdk'),
                    m.chooseEngine('?engine_host-core')];
       out.keyedBogus = m.chooseEngine('?engine-bogus');
-      out.keyedToCore = m.urlForEngine('core', 'http://h/?engine-sdk&mock=1');
+      out.keyedToOther = m.urlForEngine('${notDefault}', 'http://h/?engine-${EXPECTED_DEFAULT}&mock=1');
       out.keyedToDefault = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?engine-${notDefault}&mock=1&engine=${notDefault}');
       out.toDefault = m.urlForEngine('${EXPECTED_DEFAULT}', 'http://h/?engine=${notDefault}&mock=1');
       out.toOther = m.urlForEngine('${notDefault}', 'http://h/?mock=1');
@@ -389,19 +389,19 @@ const EXPECTED_DEFAULT = "sdk";
       rules.keyed.every((c) => c.from === "url") &&
       rules.keyedBogus.from === "default" &&
       rules.keyedBogus.ignored === "engine-bogus" &&
-      rules.keyedToCore === "http://h/?mock=1&engine=core" &&
+      rules.keyedToOther === `http://h/?mock=1&engine=${notDefault}` &&
       rules.keyedToDefault === "http://h/?mock=1",
     JSON.stringify([
       rules.keyed,
       rules.keyedBogus,
-      rules.keyedToCore,
+      rules.keyedToOther,
       rules.keyedToDefault,
     ]),
   );
 }
 
-/* Where host-core's build isn't on the server, as on the published page
-   until shimmer-host-core is public (DEV-1647). A script that runs before
+/* Where host-core's build isn't on the server, as on a copy of the page
+   served without vendor/ (DEV-1647). A script that runs before
    the page answers 404 for vendor/host-core/, so this holds wherever the
    pass runs, CI included, and no real 404 reaches the console check. */
 {

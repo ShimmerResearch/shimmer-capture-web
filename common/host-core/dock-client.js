@@ -93,6 +93,11 @@ export class HostCoreDockClient {
       },
       onEnded: (reason) => this._onEnded(reason),
     });
+    /* The page leaves the device's clock alone unless its user presses "Set
+       device clock": the Bluetooth link runs with autoClock off, and the web
+       SDK's byte write sets no clock either. The library would otherwise set
+       it before every configuration write, as Consensys does (C ABI 31). */
+    this.session.setClockWithConfiguration?.(false);
     this._status("connecting over USB (host-core engine)…");
     const t0 = performance.now();
     await this.session.start();
@@ -275,10 +280,11 @@ export class HostCoreDockClient {
 
   /**
    * What a configuration write does on this engine, for the Apply plan's
-   * first step (buildApplyPlan, DEV-1647): by default the library sets the
-   * device's clock to this host's first, as Consensys does (DEV-1642), then
-   * sends the changed chunks and reads them back. The dock protocol has no
-   * live setters, so none follow.
+   * first step (buildApplyPlan, DEV-1647): the library sends the changed
+   * chunks and reads them back. It would set the device's clock to this
+   * host's first, as Consensys does (DEV-1642), but connect() turns that off,
+   * so the label says what the session will actually do. The dock protocol
+   * has no live setters, so none follow.
    */
   get configurationWrite() {
     /* A library before C ABI 31 has no such setting, and sets no clock. */
