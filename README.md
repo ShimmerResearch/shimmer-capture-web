@@ -53,20 +53,24 @@ falls back to it if the library won't load. Either way the web SDK still supplie
 the Web Bluetooth and Web Serial links, the configuration schema and the CSV
 recorder.
 
-- The header says which runs: `SDK 0.5.28`, say, is the web SDK build, and the
-  pill beside it is the engine — `host-core 0.1.0 · ABI 44 · d90ba90` gives the
-  library's version, its ABI version and the commit it was built from (a `+`
-  after the commit means it was built with uncommitted changes). The log
-  repeats it at startup, with the branch and when it was synced.
-- Click the engine pill to switch, which reloads the page (and so closes any
-  link). `?engine=sdk` and `?engine=core` choose in the URL, and so do
-  `?engine-sdk` and `?engine-core`.
-- Before switching to host-core the pill asks the server for its build. Where
-  there is none, as on a copy of the page served without `vendor/`, it says so
-  and stays on the web SDK.
+- The header says which engine runs, with that engine's own version:
+  `Engine: shimmer-host-core 0.1.0` or `Engine: web SDK 0.5.46`. Hover over it
+  for the details. On host-core that is the library's ABI version, the commit
+  it was built from (and whether it was built with uncommitted changes), when
+  it was synced, and the web SDK build that supplies the links.
+- The log repeats it at startup, with why that engine runs: the default, the
+  address, or this browser's saved choice.
+- The button beside it switches: `Switch to web SDK` or `Switch to host-core`.
+  Switching reloads the page, and so closes any link, after asking.
+  `?engine=sdk` and `?engine=core` choose in the URL, and so do `?engine-sdk`
+  and `?engine-core`.
+- Before switching to host-core the button asks the server for its build.
+  Where there is none, as on a copy of the page served without `vendor/`, it
+  says so and stays on the web SDK.
 - Opened with `?engine=core` where there is no build, the page runs on the web
-  SDK and the pill reads `engine web SDK · no host-core here`. If the build is
-  there but won't load, the pill reads `host-core failed`. Either way the log
+  SDK, the header reads `Engine: web SDK … · host-core not available`, and
+  there is no switch. If the build is there but won't load, it reads
+  `host-core failed` and the button reads `Retry host-core`. Either way the log
   says why.
 
 ## Where this came from

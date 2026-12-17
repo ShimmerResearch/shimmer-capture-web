@@ -134,7 +134,7 @@ export function urlForEngine(engine, href = globalThis.location?.href ?? "") {
  * @param {{lib: object, source: object|null, wasmBytes: number}} hostCore what `loadHostCore` resolved with
  * @returns {{version: string|null, abi: number|null, commit: string|null, short: string|null,
  *            branch: string|null, dirty: boolean, synced: string|null, wasmKiB: number,
- *            label: string, detail: string}}
+ *            name: string, facts: string, detail: string}}
  */
 export function hostCoreVersion(hostCore) {
   const read = (f) => {
@@ -156,12 +156,10 @@ export function hostCoreVersion(hostCore) {
   const short = commit ? commit.slice(0, 7) : null;
   const dirty = src.dirty === true;
   const wasmKiB = Math.round((hostCore?.wasmBytes ?? 0) / 1024);
-  const label =
-    `host-core ${version ?? "?"}` +
-    (abi !== null ? ` · ABI ${abi}` : "") +
-    (short ? ` · ${short}${dirty ? "+" : ""}` : "");
-  const detail = [
-    `shimmer-host-core ${version ?? "(version unknown)"}`,
+  /* The name the header shows, and the facts that tell two builds of one
+     version apart, for its tooltip and the log (DEV-1782). */
+  const name = `shimmer-host-core ${version ?? "(version unknown)"}`;
+  const facts = [
     abi !== null ? `ABI ${abi}` : null,
     commit
       ? `commit ${short}${src.branch ? ` (${src.branch})` : ""}${dirty ? ", built with uncommitted changes" : ""}`
@@ -171,6 +169,7 @@ export function hostCoreVersion(hostCore) {
   ]
     .filter(Boolean)
     .join(", ");
+  const detail = `${name}, ${facts}`;
   return {
     version,
     abi,
@@ -180,7 +179,8 @@ export function hostCoreVersion(hostCore) {
     dirty,
     synced: src.synced ?? null,
     wasmKiB,
-    label,
+    name,
+    facts,
     detail,
   };
 }
@@ -192,9 +192,7 @@ export function hostCoreVersion(hostCore) {
  */
 export class HostCoreMissingError extends Error {
   constructor() {
-    super(
-      "shimmer-host-core's build isn't on this server (vendor/host-core/)",
-    );
+    super("shimmer-host-core's build isn't on this server (vendor/host-core/)");
     this.name = "HostCoreMissingError";
   }
 }

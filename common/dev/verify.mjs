@@ -283,11 +283,15 @@ await goto(`${BASE}?mock=1`);
   }
 }
 
-/* The engine pill (DEV-1647): it names the engine, and on host-core the
-   library's version, its ABI version and the commit it was built from, so a
-   report can say which build ran. It is a link to the same page on the other
-   engine. And the rules that pick the engine: the URL, then the standing
-   choice, then DEFAULT_ENGINE.
+/* The engine indicator (DEV-1647, DEV-1782): it says "Engine:" and names
+   the engine that runs, with that engine's own version. On host-core its
+   tooltip gives the library's ABI version and the commit it was built from,
+   so a report can say which build ran, and the web SDK build that supplies
+   the links. The web SDK has no header pill of its own. Beside it, a switch
+   that says where it goes links to the same page on the other engine. The
+   startup log line names the engine, its version and why it runs. And the
+   rules that pick the engine: the URL, then the standing choice, then
+   DEFAULT_ENGINE.
 
    EXPECTED_DEFAULT is the policy, pinned here so that the default changes
    only on purpose: host-core, since its build was committed beside the page
@@ -295,31 +299,61 @@ await goto(`${BASE}?mock=1`);
 const EXPECTED_DEFAULT = "core";
 {
   const pill = await evaluate(`
+    /* The log draws its lines on the next frame. */
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 60)));
     const p = document.getElementById('enginePill');
+    const s = document.getElementById('engineSwitch');
+    const m = await import(new URL('vendor/shimmer-web-sdk.esm.js', document.baseURI).href);
     return { tag: p.tagName, text: p.textContent.trim(), title: p.title,
-             href: p.getAttribute('href') ?? '', warn: p.classList.contains('warn') };
+             warn: p.classList.contains('warn'), sdk: m.SDK_VERSION,
+             sdkPill: document.getElementById('sdkPill') !== null,
+             log: [...document.querySelectorAll('#log .log-line')]
+               .map(l => l.textContent).filter(t => /engine: /.test(t)),
+             sw: { tag: s.tagName, text: s.textContent.trim(), hidden: s.hidden,
+                   href: s.getAttribute('href') ?? '', title: s.title } };
   `);
   const other = ENGINE === "core" ? "sdk" : "core";
   const notDefault = EXPECTED_DEFAULT === "core" ? "sdk" : "core";
   check(
-    "the engine pill names the engine, with host-core's version, ABI and commit",
-    ENGINE === "core"
-      ? /^host-core \d+\.\d+\.\d+ · ABI \d+ · [0-9a-f]{7}\+?$/.test(
-          pill.text,
-        ) &&
+    "the engine indicator names the running engine and its version in words, and the web SDK has no header pill of its own",
+    pill.tag === "SPAN" &&
+      !pill.warn &&
+      !pill.sdkPill &&
+      (ENGINE === "core"
+        ? /^Engine: shimmer-host-core \d+\.\d+\.\d+$/.test(pill.text) &&
           /shimmer-host-core \d+\.\d+\.\d+, ABI \d+, commit [0-9a-f]{7}/.test(
             pill.title,
-          )
-      : pill.text === "engine web SDK",
+          ) &&
+          pill.title.includes(`web SDK ${pill.sdk} supplies`)
+        : pill.text === `Engine: web SDK ${pill.sdk}`),
     JSON.stringify(pill),
   );
   check(
-    `the engine pill links to this page on the other engine (${other}), and is not marked`,
-    pill.tag === "A" &&
-      new URL(pill.href, BASE).searchParams.get("engine") === other &&
-      new URL(pill.href, BASE).searchParams.get("mock") === "1" &&
-      !pill.warn,
-    pill.href,
+    `the engine switch says where it goes and links to this page on the other engine (${other})`,
+    pill.sw.tag === "A" &&
+      !pill.sw.hidden &&
+      pill.sw.text ===
+        (other === "sdk" ? "Switch to web SDK" : "Switch to host-core") &&
+      new URL(pill.sw.href, BASE).searchParams.get("engine") === other &&
+      new URL(pill.sw.href, BASE).searchParams.get("mock") === "1",
+    JSON.stringify(pill.sw),
+  );
+  /* This pass picks its engine by the standing choice, so the line says
+     so, and on the web SDK that the default is host-core. */
+  check(
+    "the startup log line names the engine, its version and why it runs",
+    pill.log.length === 1 &&
+      (ENGINE === "core"
+        ? /: engine: shimmer-host-core \d+\.\d+\.\d+, chosen by this browser's saved setting \(shimmerCapture\.engine in local storage\)\. ABI \d+, commit [0-9a-f]{7}.*; loaded in \d+ ms\. web SDK \S+ supplies /.test(
+            pill.log[0],
+          )
+        : pill.log[0].endsWith(
+            `: engine: web SDK ${pill.sdk}, chosen by this browser's saved setting (shimmerCapture.engine in local storage)` +
+              (EXPECTED_DEFAULT === "core"
+                ? "; the default is shimmer-host-core"
+                : ""),
+          )),
+    JSON.stringify(pill.log),
   );
   const rules = await evaluate(`
     const m = await import(new URL('common/host-core/load.js', document.baseURI).href);
@@ -419,37 +453,37 @@ const EXPECTED_DEFAULT = "core";
   try {
     await goto(`${BASE}?mock=1&engine-core`);
     const missing = await evaluate(`
+      /* The log draws its lines on the next frame. */
+      await new Promise(r => requestAnimationFrame(() => setTimeout(r, 60)));
       const p = document.getElementById('enginePill');
+      const m = await import(new URL('vendor/shimmer-web-sdk.esm.js', document.baseURI).href);
       return { engine: window.__engine, text: p.textContent.trim(),
-        warn: p.classList.contains('warn'), href: p.getAttribute('href'),
-        title: p.title,
+        warn: p.classList.contains('warn'), title: p.title, sdk: m.SDK_VERSION,
+        switchHidden: document.getElementById('engineSwitch').hidden,
         said: [...document.querySelectorAll('#log .log-line')].some(l =>
           /shimmer-host-core isn't available here/.test(l.textContent)),
         failed: [...document.querySelectorAll('#log .log-line')].some(l =>
           /did not load/.test(l.textContent)) };
     `);
-    /* The pill links to the address without ?engine-core. With host-core as
-       this browser's standing choice (a core pass), that address must name
-       the web SDK, or it would ask for host-core again. */
-    const back = new URL(missing.href, BASE).searchParams;
+    /* Nothing to switch to, so the switch is hidden. */
     check(
-      "?engine-core where host-core's build isn't on the server: the web SDK runs, and the pill and log say it isn't here, not that it failed",
+      "?engine-core where host-core's build isn't on the server: the web SDK runs, the indicator and log say host-core isn't here, not that it failed, and there is no switch",
       missing.engine === "sdk" &&
-        missing.text === "engine web SDK · no host-core here" &&
+        missing.text ===
+          `Engine: web SDK ${missing.sdk} · host-core not available` &&
         missing.warn &&
+        missing.switchHidden &&
         missing.said &&
-        !missing.failed &&
-        !back.has("engine-core") &&
-        back.get("engine") === (ENGINE === "core" ? "sdk" : null),
+        !missing.failed,
       JSON.stringify(missing),
     );
 
-    /* On the web SDK, the pill asks the server before going to host-core,
-       and stays put with a toast when the build isn't there. */
+    /* On the web SDK, the switch asks the server before going to
+       host-core, and stays put with a toast when the build isn't there. */
     await goto(`${BASE}?mock=1&engine=sdk`);
     const asked = await evaluate(`
       const before = location.href;
-      document.getElementById('enginePill').click();
+      document.getElementById('engineSwitch').click();
       for (let i = 0; i < 40 && !document.querySelector('.toast'); i++)
         await new Promise(r => setTimeout(r, 50));
       await new Promise(r => setTimeout(r, 300));
@@ -457,7 +491,7 @@ const EXPECTED_DEFAULT = "core";
         toasts: [...document.querySelectorAll('.toast')].map(t => t.textContent) };
     `);
     check(
-      "the pill checks for host-core's build before switching, and stays on the web SDK with a toast when it isn't there",
+      "the switch checks for host-core's build before switching, and stays on the web SDK with a toast when it isn't there",
       asked.stayed &&
         asked.engine === "sdk" &&
         asked.toasts.some((t) => /isn't available here/.test(t)),

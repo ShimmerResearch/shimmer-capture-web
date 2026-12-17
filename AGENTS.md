@@ -48,9 +48,11 @@ surface on the library's `ShimmerSession`, `dock-client.js` the dock client's on
 its `DockSession`, and anything they cannot do throws a `HostCoreGapError` that
 `window.__hostCoreGaps()` counts.
 
-The header's engine pill shows the library's version and ABI version, read from
-the library, and the commit from `vendor/host-core/source.json`. Clicking it
-reloads the page on the other engine.
+The header's engine indicator reads `Engine:` and the running engine's own
+version (DEV-1782). On host-core its tooltip adds the ABI version, read from the
+library, and the commit from `vendor/host-core/source.json`. The web SDK has no
+header pill of its own. The switch beside the indicator reloads the page on the
+other engine.
 
 ```
 ./sync-host-core.ps1 -HostCorePath C:\dev\shimmer-host-core -Build
@@ -94,7 +96,7 @@ each with the link CRC on and off.
   fetch, so it runs in CI without the build.
 - `localStorage["shimmerCapture.engine"]` makes the choice standing, for a harness
   that builds its own URLs. The URL wins, then the standing choice, then
-  `DEFAULT_ENGINE`, and the header pill always says which engine runs.
+  `DEFAULT_ENGINE`, and the header always says which engine runs.
 - `common/engine-meter.js` times each engine's share of the main thread the same way
   for both; the figures show under the stats strip and are logged at stop.
 - `node common/dev/engine-bench.mjs` runs both engines on the same packets in Node.

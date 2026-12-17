@@ -87,6 +87,34 @@
         flex: 1 1 auto;
       }
 
+      /* DEV-1782: the engine indicator in the page's own ink, so it reads as
+         a fact about the page rather than a muted aside, and the switch
+         beside it as a small secondary button, so it reads as an action. */
+      .engine-pill {
+        color: var(--ink);
+      }
+
+      .engine-switch {
+        display: inline-flex;
+        align-items: center;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--accent-soft-border);
+        background: var(--accent-soft);
+        color: var(--accent-text);
+        font-size: 12px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+
+      .engine-switch:hover {
+        border-color: var(--accent);
+      }
+
+      .engine-switch[hidden] {
+        display: none;
+      }
+
       .subtitle {
         color: var(--muted);
         max-width: 70ch;
@@ -590,18 +618,17 @@
           </div>
         </div>
         <span class="spacer"></span>
-        <span class="pill" id="sdkPill" title="Vendored shimmer-web-sdk build"
-          >SDK …</span
+        <!-- DEV-1782: which engine runs the page, with that engine's own
+             version, and beside it a switch that says where it goes. The
+             web SDK has no pill of its own: on host-core it supplies the
+             links, not the engine, and the indicator's tooltip and the log
+             name its build. Text, title and href come from the engine block
+             in the script. -->
+        <span class="pill engine-pill" id="enginePill" role="status"
+          >Engine …</span
         >
-        <!-- DEV-1647: the engine, and on host-core its version, ABI and
-             commit. A link to this page on the other engine; the title, text
-             and href come from the engine block in the script. -->
-        <a
-          class="pill"
-          id="enginePill"
-          href="./"
-          title="The engine behind the page"
-          >engine …</a
+        <a class="engine-switch" id="engineSwitch" href="./" hidden
+          >Switch engine</a
         >
         <!-- Glyph, aria-label and tooltip all come from initThemeToggle, so
              the two apps say the same thing in the same words. -->
@@ -1461,6 +1488,7 @@
                demand (load.js), so a page on the web SDK never fetches it. */
       import {
         DEFAULT_ENGINE,
+        ENGINE_STORAGE_KEY,
         chooseEngine,
         hostCoreAvailable,
         hostCoreVersion,
@@ -1673,9 +1701,11 @@
         },
       });
 
-      $("sdkPill").textContent = sdk.SDK_VERSION
-        ? `SDK ${sdk.SDK_VERSION}`
-        : "SDK (unknown build)";
+      /* The web SDK's build, as the engine indicator and the log name it
+         (DEV-1782). */
+      const sdkName = sdk.SDK_VERSION
+        ? `web SDK ${sdk.SDK_VERSION}`
+        : "web SDK (unknown build)";
 
       // =====================================================================
       // The engine (DEV-1602, DEV-1647)
@@ -1707,21 +1737,32 @@
       );
       const missingWhy = localServer
         ? "its build isn't in vendor/host-core/ (run sync-host-core.ps1)"
-        : "this page doesn't carry its build until shimmer-host-core is public";
+        : "this copy of the page was served without vendor/host-core/";
       if (engineChoice.ignored !== null) {
         log.warn(
           `engine: "${engineChoice.ignored}" names no engine (core or sdk), so it was ignored`,
         );
       }
+      /* One startup line in one form for every case (DEV-1782): the engine
+         and its version, then why it runs (the default, the address or this
+         browser's saved choice) and, when that isn't the default, which is. */
+      const chosen = {
+        url: `chosen by ?${engineChoice.param} in the address`,
+        stored: `chosen by this browser's saved setting (${ENGINE_STORAGE_KEY} in local storage)`,
+        default: "the default",
+      }[engineChoice.from];
+      const notDefault = (e) =>
+        engineChoice.from !== "default" && DEFAULT_ENGINE !== e
+          ? `; the default is ${DEFAULT_ENGINE === "core" ? "shimmer-host-core" : "the web SDK"}`
+          : "";
       if (engine === "core") {
         try {
           hostCore = await loadHostCore();
           hostCoreInfo = hostCoreVersion(hostCore);
           log.log(
-            `engine: ${hostCoreInfo.detail}; loaded in ${hostCore.loadMs.toFixed(0)} ms` +
-              (engineChoice.from === "default"
-                ? " (the default engine; ?engine=sdk runs the web SDK)"
-                : ""),
+            `engine: ${hostCoreInfo.name}, ${chosen}${notDefault("core")}. ` +
+              `${hostCoreInfo.facts}; loaded in ${hostCore.loadMs.toFixed(0)} ms. ` +
+              `${sdkName} supplies the Bluetooth and serial links, the configuration schema and the recorder.`,
           );
         } catch (err) {
           engine = "sdk";
@@ -1729,74 +1770,67 @@
           hostCoreFailure = err?.message ?? String(err);
           if (hostCoreMissing) {
             log.warn(
-              `engine: shimmer-host-core isn't available here, so the page runs on the web SDK: ${missingWhy}`,
+              `engine: ${sdkName}, because shimmer-host-core isn't available here: ${missingWhy}`,
             );
           } else {
             log.error(
-              `engine: shimmer-host-core did not load, so the page runs on the web SDK — ${hostCoreFailure}`,
+              `engine: ${sdkName}, because shimmer-host-core did not load — ${hostCoreFailure}`,
             );
           }
         }
       } else {
-        const why = {
-          url: `by ?${engineChoice.param}`,
-          stored: "by this browser's standing choice",
-          default: "the default engine; ?engine=core runs shimmer-host-core",
-        }[engineChoice.from];
-        log.log(
-          `engine: the web SDK's own protocol code (${why})` +
-            (DEFAULT_ENGINE === "core" && engineChoice.from !== "default"
-              ? "; the default is shimmer-host-core"
-              : ""),
-        );
+        log.log(`engine: ${sdkName}, ${chosen}${notDefault("sdk")}`);
       }
       const meter = createEngineMeter(
         engine === "core" ? "host-core" : "web SDK",
       );
       {
-        /* The engine pill: which engine, and on host-core which build. A link
-           to this page on the other engine; after a failed load, to this page
-           again to retry host-core; when the build isn't here, to this page
-           without the engine parameter. */
+        /* The indicator says which engine runs, with that engine's version;
+           the switch beside it says where it goes (DEV-1782). After a failed
+           load the switch retries host-core. Where host-core's build isn't
+           on the server there is nothing to switch to, so it is hidden. */
         const pill = $("enginePill");
-        const target = hostCoreMissing
-          ? "sdk"
-          : hostCoreFailure
-            ? "core"
-            : engine === "core"
-              ? "sdk"
-              : "core";
-        pill.href = urlForEngine(target);
+        const sw = $("engineSwitch");
+        const sdkRuns =
+          `${sdkName} runs everything: the protocol, the Bluetooth and serial ` +
+          `links, the configuration schema and the recorder.`;
         if (engine === "core") {
-          pill.textContent = hostCoreInfo.label;
+          pill.textContent = `Engine: ${hostCoreInfo.name}`;
           pill.title =
-            `Engine: ${hostCoreInfo.detail}. ` +
-            `The web SDK (the SDK pill) still supplies the Bluetooth and serial links, the configuration schema and the recorder. ` +
-            `Click to run this page on the web SDK's engine instead.`;
+            `The page runs on ${hostCoreInfo.detail}. ` +
+            `${sdkName} supplies the Bluetooth and serial links, the configuration schema and the recorder.`;
         } else if (hostCoreMissing) {
-          pill.textContent = "engine web SDK · no host-core here";
+          pill.textContent = `Engine: ${sdkName} · host-core not available`;
           pill.classList.add("warn");
-          pill.title =
-            `The address asks for shimmer-host-core, but it isn't available here, so the web SDK's engine runs every link: ${missingWhy}. ` +
-            `Click to drop the engine from the address.`;
+          pill.title = `shimmer-host-core isn't available here (${missingWhy}), so ${sdkRuns}`;
         } else if (hostCoreFailure) {
-          pill.textContent = "engine web SDK · host-core failed";
+          pill.textContent = `Engine: ${sdkName} · host-core failed`;
           pill.classList.add("warn");
-          pill.title =
-            `shimmer-host-core did not load (${hostCoreFailure}), so the web SDK's engine runs every link. ` +
-            `Click to try host-core again.`;
+          pill.title = `shimmer-host-core did not load (${hostCoreFailure}), so ${sdkRuns}`;
         } else {
-          pill.textContent = "engine web SDK";
-          pill.title =
-            `The web SDK's own protocol code runs every link. ` +
-            `Click to run this page on shimmer-host-core${DEFAULT_ENGINE === "core" ? ", the default engine" : ""}, where its build is available.`;
+          pill.textContent = `Engine: ${sdkName}`;
+          pill.title = sdkRuns;
         }
+        const target = engine === "core" ? "sdk" : "core";
+        const targetName =
+          target === "sdk" ? "the web SDK" : "shimmer-host-core";
+        sw.hidden = hostCoreMissing;
+        sw.href = urlForEngine(target);
+        sw.textContent = hostCoreFailure
+          ? "Retry host-core"
+          : target === "sdk"
+            ? "Switch to web SDK"
+            : "Switch to host-core";
+        sw.title =
+          `Reload this page on ${targetName}` +
+          (target === DEFAULT_ENGINE ? ", the default engine" : "") +
+          `. Reloading closes the link to the sensor and stops a recording, so you are asked first.`;
         /* Switching reloads the page, which drops a link and any recording
            in progress: ask first if there is one. And before going to
            host-core, ask the server whether it has the build: on the
            published page it doesn't yet, and a reload that can only fall
            back would throw the link away for nothing. */
-        pill.addEventListener("click", async (e) => {
+        sw.addEventListener("click", async (e) => {
           /* Going to host-core waits on the server's answer, so the link's
              own navigation is held and made below. */
           const toCore = target === "core";
@@ -1834,7 +1868,7 @@
             );
             return;
           }
-          location.assign(pill.href);
+          location.assign(sw.href);
         });
       }
       window.__engine = engine;
