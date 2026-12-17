@@ -5737,6 +5737,17 @@
               return true;
 
             case "inquiry": {
+              /* The plan leaves this step out where the link has no inquiry
+                 (`caps.inquiry`, false over USB-C: neither dock client has
+                 one). Feature-detected here too, so a plan built without caps
+                 skips it rather than reporting a write that succeeded as a
+                 failure and never reaching the re-read. */
+              if (typeof client?.inquiry !== "function") {
+                log.log(
+                  "this link has no channel inquiry — going on to the re-read",
+                );
+                return true;
+              }
               const info = await withDevice("re-inquire the channel list", () =>
                 client.inquiry(),
               );
@@ -6096,7 +6107,7 @@
                  Disconnect is pressed: `client` is cleared only once the link has
                  closed, after the read it cut off has failed (DEV-1524). */
         linkLive: (c) => linkLive(c),
-        fileNamePrefix: () => `Shimmer3R_${macTail()}`,
+        fileNamePrefix: () => fileNamePrefix(),
         onBusyChange: (working) => {
           calibBusy = working;
           regate();
@@ -6113,7 +6124,7 @@
         identifiedHardwareVersion: () => identifiedHardwareVersion,
         log,
         toast: showToast,
-        fileNamePrefix: () => `Shimmer3R_${macTail()}`,
+        fileNamePrefix: () => fileNamePrefix(),
         deviceLabel: () => deviceName || deviceMac || "",
         canRun: () =>
           selfTestUnavailableReason() ??
@@ -6170,7 +6181,7 @@
         mode: () => mode,
         log,
         toast: showToast,
-        fileNamePrefix: () => `Shimmer3R_${macTail()}`,
+        fileNamePrefix: () => fileNamePrefix(),
         deviceLabel: () => deviceName || deviceMac || "",
         canSample: driftSampleSkipReason,
         /* Each sample goes through the page's own busy flag, so a self-test or
@@ -6623,6 +6634,25 @@
         return mac ? mac.slice(-4).toUpperCase() : "0000";
       }
 
+      /**
+       * The connected sensor's family, as the first part of every file name
+       * the page saves: the recording, the self-test report, the clock-drift
+       * export and the calibration dump. From the hardware version the sensor
+       * stated (3 = Shimmer3, 10 = Shimmer3R), never the defaulted one, and
+       * plain "Shimmer" when it stated none. Every file was named Shimmer3R
+       * before, whatever was connected.
+       */
+      function familyName() {
+        if (identifiedHardwareVersion === 3) return "Shimmer3";
+        if (identifiedHardwareVersion === 10) return "Shimmer3R";
+        return "Shimmer";
+      }
+
+      /** `<family>_<last 4 of MAC>`, the start of every saved file's name. */
+      function fileNamePrefix() {
+        return `${familyName()}_${macTail()}`;
+      }
+
       function stampNow() {
         const d = new Date();
         const p2 = (n) => String(n).padStart(2, "0");
@@ -6633,7 +6663,7 @@
       }
 
       function recordFileName() {
-        return `Shimmer3R_${macTail()}_${stampNow()}.csv`;
+        return `${fileNamePrefix()}_${stampNow()}.csv`;
       }
 
       /** Keep the file-name preview honest while nothing is recording. */
@@ -8371,11 +8401,17 @@
        *   ?mock=1&debug=1      log every command and reply to the console
        *   ?mock=1&battMs=500   re-read the battery every 500 ms instead of
        *                        at the chosen interval (DEV-1512); Off stays off
+       *   ?mock=1&link=usb     the mock as the USB-C link: the page runs it as
+       *                        a USB connection, unframed, and its client has
+       *                        no inquiry(), as neither dock client has. Its
+       *                        commands are still the Bluetooth ones: it is
+       *                        for the page's USB paths, not the dock protocol
        */
       function setUpMock() {
         if (!mockEnabledFromUrl()) return;
         const params = new URLSearchParams(location.search);
-        const framed = params.get("framed") !== "0";
+        const usbLink = params.get("link") === "usb";
+        const framed = !usbLink && params.get("framed") !== "0";
         const rateHz = Number(params.get("rate")) || 51.2;
         /* `1.01.010` — major.minor.patch, the way the firmware releases are
                  named, so the value pasted into the URL is the one from the
@@ -8474,7 +8510,7 @@
         }
         const btn = $("btnMock");
         btn.hidden = false;
-        btn.textContent = `Connect (mock, ${framed ? "framed" : "unframed"})`;
+        btn.textContent = `Connect (mock, ${usbLink ? "USB-C" : framed ? "framed" : "unframed"})`;
         /* The BLE transport builder, so its options can be read off on a host
                  with no sensor and no Web Bluetooth — constructing one does not go
                  near the radio, only `connect()` does. Side-effect free: the tap is
@@ -8485,7 +8521,11 @@
             framed
               ? "framed, like BLE"
               : "an unframed byte stream, like Classic Bluetooth or the dock"
-          }, at ${fmtHz(rateHz)}.`,
+          }, at ${fmtHz(rateHz)}.${
+            usbLink
+              ? " It is run as the USB-C link, with no channel inquiry."
+              : ""
+          }`,
         );
 
         connectMock = async () => {
@@ -8605,14 +8645,22 @@
               mockConnecting = null;
               connect.setOwnConnect(null);
             }
+            /* As the USB-C link, the client loses inquiry() as the page sees
+                     it: neither dock client has one. Shadowed on the instance
+                     once it has connected, so its own connect is untouched. */
+            if (usbLink) mockClient.inquiry = undefined;
             connect.setConnected(true, "mock");
             // As a real link's onConnected does (DEV-1520).
             if (!reconnect) showToast("Connected via mock", "ok");
             const finished = await afterConnect({
               client: mockClient,
-              mode: framed ? "ble" : "rfcomm",
+              mode: usbLink ? "usb" : framed ? "ble" : "rfcomm",
               transport,
-              label: framed ? "mock (framed)" : "mock (unframed)",
+              label: usbLink
+                ? "mock (USB-C)"
+                : framed
+                  ? "mock (framed)"
+                  : "mock (unframed)",
               mock: true,
             });
             /* Not when Disconnect, or a drop, ended the link part-way

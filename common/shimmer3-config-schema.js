@@ -68,7 +68,8 @@
  *   exg: boolean, sensors: boolean, battery: boolean, status: boolean,
  *   sdTransfer: boolean, branding: boolean, factoryTest: boolean,
  *   ledToggle: boolean, rtcRead: boolean, eventChannel: boolean,
- *   audio: boolean, configurationWrite: {label: string, live: boolean}|null,
+ *   audio: boolean, inquiry: boolean,
+ *   configurationWrite: {label: string, live: boolean}|null,
  * }}
  */
 export function describeShimmer3Caps(client, mode) {
@@ -167,6 +168,12 @@ export function describeShimmer3Caps(client, mode) {
        GET_AUDIO_STATUS, which the dock protocol does not carry. This says the
        page CAN ask; the sensor's answer decides the rest. */
     audio: has("supportsAudio") && has("getAudioStatus") && mode !== "usb",
+    /* The channel inquiry (INQUIRY, 0x01), and link-gated: the dock protocol
+       has no such command, so neither dock client (the web SDK's
+       WiredShimmerClient, host-core's HostCoreDockClient) carries
+       `inquiry()`. {@link buildApplyPlan} leaves its re-inquire step out
+       without it, so a USB-C Apply goes on to the re-read. */
+    inquiry: has("inquiry") && mode !== "usb",
     /* Not a boolean: what this client's configuration write does, when the
        client says (DEV-1647), as `{ label, live }`; otherwise null. The
        host-core clients say, because their write isn't the web SDK's: the
@@ -409,7 +416,9 @@ const STEP_REREAD = "readInfoMemBytes";
  *     just set.
  *  5. `inquiry` then a fresh InfoMem read — so the page's channel schema and
  *     its baseline image both come from the device rather than from what the
- *     page believes it wrote.
+ *     page believes it wrote. The inquiry only where the link has one
+ *     (`caps.inquiry`): the dock protocol behind USB-C has none, and there is
+ *     no stream there for a channel list to describe.
  *
  * SET COMMANDS ARE NACKED WHILE SENSING. `ShimBt_processPacket` blocks every
  * command in `ShimBt_isCmdBlockedWhileSensing` while `shimmerStatus.sensing`
@@ -510,11 +519,17 @@ export function buildApplyPlan(dirtyKeys, ctx = {}) {
   }
 
   // 5. Read back what the device now says, rather than trusting the write.
-  steps.push({
-    step: STEP_INQUIRY,
-    label: "Re-inquire the channel list and rate",
-    kind: "refresh",
-  });
+  /* The inquiry where the link has one. Listing it over USB-C made the run
+     call an `inquiry()` neither dock client has, so a write that had
+     succeeded was reported as failed and the re-read below never ran. With no
+     caps, the link decides. */
+  if (caps.inquiry ?? ctx.mode !== "usb") {
+    steps.push({
+      step: STEP_INQUIRY,
+      label: "Re-inquire the channel list and rate",
+      kind: "refresh",
+    });
+  }
   steps.push({
     step: STEP_REREAD,
     label: "Re-read the configuration image and re-baseline the form",
