@@ -1022,6 +1022,60 @@ check(
   apply.row0,
 );
 
+/* The re-inquire step only where the link has an inquiry (DEV-1780). Neither
+   dock client has inquiry(): the dock protocol behind USB-C has no INQUIRY.
+   Listing the step anyway made a USB-C Apply call it, report "client.inquiry
+   is not a function" after a write that had succeeded, and stop before the
+   re-read. The real clients, not stand-ins, so a dock client that gains or
+   loses the method shows up here. */
+const inquiryPlan = await evaluate(`
+  const [m, sdk, dock] = await Promise.all([
+    import('/common/shimmer3-config-schema.js'),
+    import('/vendor/shimmer-web-sdk.esm.js'),
+    import('/common/host-core/dock-client.js'),
+  ]);
+  const wired = new sdk.WiredShimmerClient({ transport: new sdk.LoopbackTransport() });
+  const radio = new sdk.Shimmer3RClient({ debug: false });
+  const steps = (caps, mode) =>
+    m.buildApplyPlan(['samplingRateHz'], { caps, mode }).steps.map((s) => s.step);
+  return {
+    dockClients: {
+      wired: typeof wired.inquiry,
+      hostCore: typeof dock.HostCoreDockClient.prototype.inquiry,
+    },
+    caps: {
+      wiredUsb: m.describeShimmer3Caps(wired, 'usb').inquiry,
+      radioBle: m.describeShimmer3Caps(radio, 'ble').inquiry,
+      radioRfcomm: m.describeShimmer3Caps(radio, 'rfcomm').inquiry,
+      radioUsb: m.describeShimmer3Caps(radio, 'usb').inquiry,
+    },
+    plans: {
+      wiredUsb: steps(m.describeShimmer3Caps(wired, 'usb'), 'usb'),
+      radioBle: steps(m.describeShimmer3Caps(radio, 'ble'), 'ble'),
+      noCapsUsb: steps(undefined, 'usb'),
+      noCapsBle: steps(undefined, 'ble'),
+    },
+  };
+`);
+check(
+  "the Apply plan re-inquires only on a link with an inquiry, and always re-reads",
+  inquiryPlan.dockClients.wired === "undefined" &&
+    inquiryPlan.dockClients.hostCore === "undefined" &&
+    inquiryPlan.caps.wiredUsb === false &&
+    inquiryPlan.caps.radioBle === true &&
+    inquiryPlan.caps.radioRfcomm === true &&
+    inquiryPlan.caps.radioUsb === false &&
+    !inquiryPlan.plans.wiredUsb.includes("inquiry") &&
+    !inquiryPlan.plans.noCapsUsb.includes("inquiry") &&
+    inquiryPlan.plans.radioBle.slice(-2).join() ===
+      "inquiry,readInfoMemBytes" &&
+    inquiryPlan.plans.noCapsBle.slice(-2).join() ===
+      "inquiry,readInfoMemBytes" &&
+    inquiryPlan.plans.wiredUsb.at(-1) === "readInfoMemBytes" &&
+    inquiryPlan.plans.noCapsUsb.at(-1) === "readInfoMemBytes",
+  JSON.stringify(inquiryPlan),
+);
+
 // ===========================================================================
 // SD card tab
 //
@@ -1776,6 +1830,103 @@ check(
 );
 
 // ===========================================================================
+/* An Apply over the USB-C link (DEV-1780). The mock, run as that link: the
+   page takes it as a USB connection and its client has no inquiry(), as
+   neither dock client has. Before the fix the plan still listed "Re-inquire
+   the channel list", so the run called client.inquiry(), reported the write
+   that had succeeded as failed ("Apply stopped at step …") and never reached
+   the re-read: the form kept "1 change" until "Read from device". */
+console.log("\n--- USB-C link: Apply re-reads without an inquiry ---");
+await goto(`${BASE}?mock=1&link=usb`);
+check(
+  "connect the mock as the USB-C link",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const usbApply = await evaluate(`
+  const toasts = [];
+  const seen = new MutationObserver((records) => {
+    for (const r of records)
+      for (const n of r.addedNodes)
+        if (n.classList?.contains('toast')) toasts.push(n.textContent);
+  });
+  seen.observe(document.body, { childList: true, subtree: true });
+  const linkState = {
+    link: document.getElementById('idLink').textContent,
+    streamTabOff: document.getElementById('tabBtnStream').disabled,
+    inquiry: typeof window.mockClient.inquiry,
+    recName: document.getElementById('recName').textContent,
+  };
+  const h = document.getElementById('rateHelper');
+  h.value = '204.8'; h.dispatchEvent(new Event('change', { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 80));
+  const pillBefore = document.getElementById('dirtyPill').textContent;
+  const logFrom = document.querySelectorAll('#log .log-line').length;
+  window.mockTransport.writes.length = 0;
+  document.getElementById('btnApply').click();
+  for (let i = 0; i < 300; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    if (document.getElementById('dirtyPill').hidden) break;
+  }
+  await new Promise((r) => setTimeout(r, 200));
+  seen.disconnect();
+  const ops = window.mockTransport.writes.map((w) => w.bytes[0]);
+  return {
+    ...linkState, pillBefore, toasts,
+    confirm: window.__confirm ?? '',
+    lines: [...document.querySelectorAll('#log .log-line')].slice(logFrom).map((l) => l.textContent),
+    lastOps: ops.slice(-3).map((o) => '0x' + o.toString(16)).join(' '),
+    dirtyHidden: document.getElementById('dirtyPill').hidden,
+    changedAfter: document.querySelectorAll('.hexview-byte.changed').length,
+  };
+`);
+check(
+  "the page runs the mock as the USB-C link, with no inquiry on its client",
+  /USB-C/.test(usbApply.link) &&
+    usbApply.streamTabOff === true &&
+    usbApply.inquiry === "undefined",
+  `link "${usbApply.link}", stream tab off ${usbApply.streamTabOff}, inquiry ${usbApply.inquiry}`,
+);
+check(
+  "a Shimmer3R's files are still named Shimmer3R_<mac>_… (DEV-1780)",
+  /^Shimmer3R_8091_\d{8}_\d{6}\.csv$/.test(usbApply.recName),
+  usbApply.recName,
+);
+{
+  const stepLines = usbApply.confirm
+    .split("\n")
+    .filter((l) => /^\s+\d+\. /.test(l));
+  check(
+    "a USB-C Apply's confirmation lists no re-inquire step and ends with the re-read",
+    /^\d+ changes?$/.test(usbApply.pillBefore) &&
+      !/Re-inquire/.test(usbApply.confirm) &&
+      stepLines.length > 0 &&
+      /Re-read the configuration image/.test(stepLines.at(-1)),
+    stepLines.map((l) => l.trim()).join(" | "),
+  );
+}
+check(
+  "a USB-C Apply runs to the end: re-read, re-baselined, 0 changes, no failure",
+  usbApply.dirtyHidden &&
+    usbApply.changedAfter === 0 &&
+    usbApply.lastOps === "0x8e 0x8e 0x8e" &&
+    usbApply.toasts.some((t) => /Configuration applied/.test(t)) &&
+    !usbApply.toasts.some((t) => /Apply stopped/.test(t)) &&
+    !usbApply.lines.some((l) =>
+      /inquiry is not a function|inquire the channel list failed/.test(l),
+    ) &&
+    usbApply.lines.some((l) =>
+      /apply step \d+\/\d+: Re-read the configuration image/.test(l),
+    ),
+  JSON.stringify({
+    lastOps: usbApply.lastOps,
+    dirtyHidden: usbApply.dirtyHidden,
+    changedAfter: usbApply.changedAfter,
+    toasts: usbApply.toasts,
+    steps: usbApply.lines.filter((l) => /apply step|inquir/i.test(l)),
+  }),
+);
+
+// ===========================================================================
 console.log("\n--- unframed (Classic-Bluetooth-like, 3-byte dribble) ---");
 await goto(`${BASE}?mock=1&framed=0&rate=102.4`);
 check(
@@ -2388,6 +2539,7 @@ const brandUnknown = (await connectUnidentified(
     stats: window.__brandStats(),
     derived: window.brandEditor.fields().ble,
     preview: window.__brandPreview('btClassic'),
+    recName: document.getElementById('recName').textContent,
     /* The identification warning itself. The SD tab's refusal on this
        sensor also says it "did not report its hardware version", so a bare
        match on that phrase counts both. */
@@ -2396,6 +2548,15 @@ const brandUnknown = (await connectUnidentified(
 `,
     )
   : null;
+/* Files are named by the family the sensor stated (DEV-1780), and a sensor
+   that stated none is not called a Shimmer3R for it. */
+if (brandUnknown) {
+  check(
+    "a sensor that will not say its family records to Shimmer_<mac>_<stamp>.csv",
+    /^Shimmer_8091_\d{8}_\d{6}\.csv$/.test(brandUnknown.recName),
+    brandUnknown.recName,
+  );
+}
 if (!brandUnknown) {
   skipCheck(
     "an unidentified sensor keeps the SHORT BLE cap, even though the config form defaulted to a Shimmer3R",
@@ -6387,8 +6548,14 @@ const identS3 = await evaluate(`${IDENT}
     idReads: (window.mockTransport.writes ?? [])
       .filter(w => (w.bytes ?? w.data)[0] === 0x66).length,
     verReads: (window.mockTransport.writes ?? [])
-      .filter(w => (w.bytes ?? w.data)[0] === 0xa1).length };
+      .filter(w => (w.bytes ?? w.data)[0] === 0xa1).length,
+    recName: t('recName') };
 `);
+check(
+  "a Shimmer3 records to Shimmer3_<mac>_<stamp>.csv, not Shimmer3R_ (DEV-1780)",
+  /^Shimmer3_8091_\d{8}_\d{6}\.csv$/.test(identS3.recName),
+  identS3.recName,
+);
 check(
   "a Shimmer3 reports its RN module, parsed to the version the module named",
   /* The reply is the module's own banner, forwarded by the firmware with the

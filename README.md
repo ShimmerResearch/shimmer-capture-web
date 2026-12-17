@@ -666,7 +666,11 @@ one.
 
 ### The recording
 
-Recording writes a CSV named `Shimmer3R_<last 4 of MAC>_<yyyymmdd_hhmmss>.csv`.
+Recording writes a CSV named `<family>_<last 4 of MAC>_<yyyymmdd_hhmmss>.csv`,
+where the family is the one the sensor reports: `Shimmer3R` or `Shimmer3`, or
+`Shimmer` when it doesn't say. The self-test report, the clock-drift export and
+the calibration dump start their names the same way. Before DEV-1780 every one
+of these files was named `Shimmer3R_…`, a Shimmer3's included.
 Its columns are derived from the first frame that arrives, so they are the
 channels the sensor is sending rather than the ones the page expected, and rows
 stream straight to the file you pick instead of being held in memory — a long
@@ -1029,6 +1033,7 @@ one is a useful thing to be able to see.
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `?mock=1`          | Framed replies, one per notification — how BLE behaves.                                                                                                                                                                            |
 | `&framed=0`        | Replies dribbled three bytes at a time — how a Classic-Bluetooth or USB byte stream behaves, and what re-framing is for.                                                                                                           |
+| `&link=usb`        | Run the mock as the USB-C link, unframed: the page takes it as a USB connection, and its client has no channel inquiry, as neither dock client has. Its commands are still the Bluetooth ones: it tests the page, not the dock.    |
 | `&rate=<Hz>`       | Sampling rate, default 51.2.                                                                                                                                                                                                       |
 | `&sdKBps=`         | Throttle the synthetic card's transfer rate, so progress and abort have something to act on.                                                                                                                                       |
 | `&fw=`             | Report a different firmware version, to see the SD tab refuse an unsupported one.                                                                                                                                                  |
