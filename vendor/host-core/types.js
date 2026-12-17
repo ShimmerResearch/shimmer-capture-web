@@ -1,0 +1,197 @@
+/** The states, events and values of the C ABI (include/shimmer_host_core.h), as TypeScript types. */
+/** A protocol's state: `LogAndStreamProtocol.state`, and STATE_CHANGED's `state`. */
+export const State = {
+    DISCONNECTED: 0,
+    /** The handshake is in progress. */
+    CONNECTING: 1,
+    /** Configured, not streaming. */
+    READY: 2,
+    STARTING: 3,
+    STREAMING: 4,
+    STOPPING: 5,
+    FAILED: 6,
+    /** The data-rate test is running (`LogAndStreamProtocol.startDataRateTest`). */
+    TESTING: 7,
+    /** A configuration is being written and read back (`LogAndStreamProtocol.setSamplingRate`). */
+    CONFIGURING: 8,
+    /** The factory test is running (`LogAndStreamProtocol.startFactoryTest`). */
+    FACTORY_TESTING: 9,
+    /** An SD file is downloading (`LogAndStreamProtocol.sdDownload`). */
+    TRANSFERRING: 10,
+};
+/** The kinds of event, as the C ABI numbers them. */
+export const EventType = {
+    /** The state changed; see `state`. */
+    STATE_CHANGED: 1,
+    /** The handshake finished: the device is configured and ready to stream; or an SD data file's
+     * header was read. The channels are known from now on. See `message`. */
+    INITIALISED: 2,
+    /** One decoded data packet, or SD data file record; see `values` and `packet`. */
+    SAMPLE: 3,
+    /** The protocol failed, for instance a command timed out; see `message`. */
+    ERROR: 4,
+    /** Bytes were dropped, or something was ignored, for information; see `message`. */
+    DISCARDED: 5,
+    /** The host reported that the link to the device was lost; see `message` for why. */
+    LINK_LOST: 6,
+    /** The data-rate test so far, every 250 ms while it measures; see `dataRate`. */
+    DATA_RATE_PROGRESS: 7,
+    /** How the data-rate test ended; every test ends with exactly one. See `dataRate`, and `message`
+     * for the figures or why it ended early. */
+    DATA_RATE_RESULT: 8,
+    /** How a configuration write ended; every write ends with exactly one. `values`: complete (1 if
+     * every change was written, else 0) and the sampling rate afterwards (Hz); `message`: what was
+     * written, or why not. */
+    CONFIGURATION_RESULT: 9,
+    /** The battery, from every reply to GET_VBATT: the handshake's, one a minute after, and
+     * `LogAndStreamProtocol.readBattery`'s. See `battery`, and `message` for a summary. */
+    BATTERY: 10,
+    /** The device's status, from every reply to GET_STATUS (one whenever a READY link has been quiet
+     * for 5 s, and `LogAndStreamProtocol.readStatus`'s), and whenever the device pushes it unasked (a
+     * dock, the button). See `status`, and `message` for a summary. */
+    STATUS: 11,
+    /** The device's clock, from the reply to `LogAndStreamProtocol.readRealTimeClock`; see
+     * `realTimeClockMs`. */
+    REAL_TIME_CLOCK: 12,
+    /** How `LogAndStreamProtocol.startLogging` or `stopLogging` ended; each ends with exactly one.
+     * `values`: complete (1 if the device acknowledged the command, else 0) and start (1 for a start,
+     * 0 for a stop); `message`: what happened. An acknowledged start does not say the device logs:
+     * its STATUS does. */
+    LOGGING_RESULT: 13,
+    /** How `LogAndStreamProtocol.startFactoryTest` ended, and the device's report; each test ends with
+     * exactly one. See `factoryTest`; `values`: its five, as the C ABI gives them; `message`: the
+     * report. */
+    FACTORY_TEST_RESULT: 14,
+    /** The factory test's report as it comes (C ABI 27): `message` is the next part the protocol
+     * collected (the TEST START line whole, then the text as it arrives, without bytes that are not
+     * text). Joined in order, the parts are FACTORY_TEST_RESULT's report, which follows them. */
+    FACTORY_TEST_REPORT_TEXT: 42,
+    /** How `LogAndStreamProtocol.readBluetoothModuleVersion`, `toggleLed` or `updateSdLogConfig`
+     * ended; each ends with exactly one. `values`: complete (1 if the device answered, else 0) and the
+     * command's opcode (0xA1, 0x06 or 0x9C); `message`: the Bluetooth module's version text for a
+     * version read that is complete, otherwise what happened, or why not. */
+    COMMAND_RESULT: 15,
+    /** How an SD card call ended (`LogAndStreamProtocol.sdFreeSpace`, `sdListDirectory`,
+     * `sdFileInfo`, `sdDelete` or `sdDownload`); each ends with exactly one. See `sd`, and `message`
+     * for what happened, or why not. */
+    SD_RESULT: 16,
+    /** A download's verified bytes, in order; see `offset` and `bytes`. */
+    SD_DATA: 17,
+    /** How `LogAndStreamProtocol.readNames`, `writeNames` or `restoreStockNames` ended; each ends
+     * with exactly one. See `names`, and `message` for what was read, or why not. */
+    NAMES_RESULT: 18,
+    /** The bytes `DockProtocol.readExpansionBoardMemory` read, just before its DOCK_RESULT; see
+     * `offset` and `bytes`. */
+    EXPANSION_BOARD_MEMORY: 19,
+    /** How a `DockProtocol` request ended; see `dock`. */
+    DOCK_RESULT: 20,
+    /** Which of a base's slots hold a Shimmer, from `SmartDockProtocol.connect` and
+     * `readOccupancy`, and when the base sends its slots unasked; see `occupancy`. */
+    OCCUPANCY: 21,
+    /** The slot a base routes to the Shimmer's UART, or none; see `activeSlot`. */
+    ACTIVE_SLOT: 22,
+    /** The base restarted, and routes no slot. */
+    SMARTDOCK_RESTARTED: 23,
+    /** How a `SmartDockProtocol` request ended; see `base`. */
+    SMARTDOCK_RESULT: 24,
+    /** How `LogAndStreamProtocol.probeEventChannel` or `setEventStream` ended; each ends with exactly
+     * one. See `eventStream`, and `message` for what happened. */
+    EVENT_STREAM_RESULT: 30,
+    /** One record of the event channel, from a device this link opted in to
+     * (`LogAndStreamProtocol.setEventStream`): the inputs' state, a button or TTL edge, or a loss. See
+     * `record`, and `message` for what it says. */
+    EVENT_RECORD: 31,
+    /** The event channel's status, from the reply to `LogAndStreamProtocol.readEventChannelStatus`;
+     * see `eventChannelStatus`, and `message` for a summary. */
+    EVENT_CHANNEL_STATUS: 32,
+    /** Whether the firmware records audio, from `LogAndStreamProtocol.probeAudio`; each probe ends
+     * with exactly one. See `audioSupport`, and `message` for what happened. */
+    AUDIO_SUPPORT: 33,
+    /** The audio recorder's status, from the reply to `LogAndStreamProtocol.readAudioStatus`; see
+     * `audioStatus`, and `message` for a summary. */
+    AUDIO_STATUS: 34,
+    /** A NeuroLynQ Span's radio settings, from `SpanProtocol.connect`, `readSettings` and
+     * `writeSettings`; see `settings`. */
+    SPAN_SETTINGS: 43,
+    /** The energy a Span measured on each MHz from 2400 (`SpanProtocol.spectrumScan`); see
+     * `spectrum`. */
+    SPECTRUM: 44,
+    /** A node's reading (RSP_DATA), as the Span received it; see `frame` and `nodeData`. */
+    NODE_DATA: 45,
+    /** A node's status (RSP_STATUS), as the Span received it; see `frame` and `nodeStatus`. */
+    NODE_STATUS: 46,
+    /** Any other radio frame addressed to the Span; see `frame`. */
+    RADIO_FRAME: 47,
+    /** The Span restarted, and holds the settings it stored. */
+    POWER_ON_RESET: 48,
+    /** How a `SpanProtocol` request ended; see `span`. */
+    SPAN_RESULT: 49,
+    /** InfoMem a NeuroLynQ node read (`NodeProtocol.readInfoMem`); see `offset` and `bytes`. */
+    NODE_INFOMEM: 50,
+    /** A NeuroLynQ node's radio settings, stored (InfoMem's) or live (the radio's own); see
+     * `settings` and `stored`. */
+    NODE_RADIO_SETTINGS: 51,
+    /** How a `NodeProtocol` request ended; see `node`. */
+    NODE_RESULT: 52,
+    /** A Verisense node's storage INFO; see `storage`. */
+    NODE_STORAGE_INFO: 53,
+    /** A session of a node's directory; see `session`. */
+    NODE_STORAGE_SESSION: 54,
+    /** A session's files and their sizes; see `handle` and `files`. */
+    NODE_STORAGE_FILES: 55,
+    /** One READ window: the bytes that came in order, and what the window counted; see `window` and
+     * `bytes`. */
+    NODE_STORAGE_WINDOW: 56,
+    /** After each window of a file read whole; see `progress`. */
+    NODE_STORAGE_PROGRESS: 57,
+    /** A download's plan; see `files`, `bytes` and `message` (`<stamp>/<mac folder>`). */
+    NODE_STORAGE_PLAN: 58,
+    /** A file read whole on its own (`readStorageFile`); see `handle`, `file` and `bytes`. */
+    NODE_STORAGE_DATA: 59,
+    /** A download's file, read whole and checked; see `index`, `path` and `bytes`. */
+    NODE_STORAGE_FILE: 60,
+};
+/** How a factory test ended: FACTORY_TEST_RESULT's second value. */
+export const FactoryTestOutcome = {
+    /** The report's TEST END line came. */
+    COMPLETE: 0,
+    /** The device refused the test (a NACK): it does not run it while it is sensing. */
+    REFUSED: 1,
+    /** No ACK within 2 s: the command did not land. */
+    UNANSWERED: 2,
+    /** The report did not finish in time, or the protocol failed first. */
+    INCOMPLETE: 3,
+    LINK_LOST: 4,
+};
+/** The report's Overall Result line: FACTORY_TEST_RESULT's fourth value. */
+export const FactoryTestVerdict = {
+    /** No such line: the LED suites print none, nor does a report cut short. */
+    NONE: 0,
+    PASS: 1,
+    FAIL: 2,
+};
+/** The name of a value of one of the objects above, e.g. `nameOf(State, 2)` is "READY". */
+export function nameOf(values, value) {
+    for (const [name, v] of Object.entries(values))
+        if (v === value)
+            return name;
+    throw new RangeError(`${value} is not one of ${Object.keys(values).join(", ")}`);
+}
+/** @internal A family's `of(event)`: `read` gives its value from an event of one of `types`; null
+ * for any other event. */
+export function eventValue(types, read) {
+    return (e) => (types.includes(e.type) ? read(e) : null);
+}
+/** From BATTERY's three values, in the C ABI's order. */
+export function batteryFrom(v) {
+    return { volts: v[0], percent: v[1], chargerStatus: v[2] };
+}
+/** Milliseconds on a clock that never jumps, for the `monotonicMs` arguments. */
+export function monotonicMs() {
+    return Math.floor(performance.now());
+}
+/** Milliseconds since the Unix epoch, for the `wallMs` arguments. */
+export function wallMs() {
+    return Date.now();
+}
+//# sourceMappingURL=types.js.map

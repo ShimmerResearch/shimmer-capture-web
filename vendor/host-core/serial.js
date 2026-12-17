@@ -1,0 +1,463 @@
+/**
+ * A Shimmer3 or Shimmer3R over Bluetooth Classic, through Web Serial: a `Link` for
+ * `ShimmerSession`, as `BleLink` is for BLE. And a port that speaks the dock protocol, a
+ * Shimmer3R's USB-C port or a dock's (`UsbSerialLink`), a multi-slot dock's two ports
+ * (`requestSmartDockPort`), and a NeuroLynQ Span's port (`SpanSerialLink`, at the end).
+ *
+ *     const link = new SerialLink(await requestSerialPort());   // the browser's port chooser
+ *     const [port] = await allowedSerialPorts();                // or one allowed before
+ *     const session = new ShimmerSession(lib, link);
+ *     await session.start();                                    // opens the port, then the handshake
+ *
+ * Both devices offer Bluetooth Classic's serial port profile (SPP). Pair the sensor with the
+ * computer first. The chooser lists every serial port, not only the ones that offer SPP: Chrome on
+ * Windows gives a paired device's Bluetooth serial port no service class, so a filter on SPP would
+ * match none of them. The protocol is the same as over BLE; only the bytes' path differs, and the
+ * library frames whatever chunks arrive.
+ */
+import { startProbe } from "./neurolynq/probe.js";
+/** Bluetooth Classic's serial port profile (SPP), the service both devices offer. */
+export const SERIAL_PORT_PROFILE = "00001101-0000-1000-8000-00805f9b34fb";
+/**
+ * For `requestPort`: every serial port, with SPP allowed. No filter: Chrome on Windows gives a paired
+ * device's Bluetooth serial port no service class (its `getInfo()` is empty), so a filter on SPP
+ * would match none of them, and the chooser would be empty.
+ */
+export const SHIMMER_SERIAL_REQUEST_OPTIONS = {
+    allowedBluetoothServiceClassIds: [SERIAL_PORT_PROFILE],
+};
+/** Whether a port's Bluetooth service is the serial port profile, in either form. */
+function offersSerialPortProfile(id) {
+    return typeof id === "number" ? id === 0x1101 : String(id).toLowerCase() === SERIAL_PORT_PROFILE;
+}
+/**
+ * Whether a port may be a Shimmer's Bluetooth Classic port: it offers SPP, or it says nothing of
+ * itself, neither a Bluetooth service nor USB ids, as Chrome on Windows gives a paired device's
+ * Bluetooth serial port. A port with USB ids, or another Bluetooth service, is not one.
+ */
+function mayBeBluetoothClassic(port) {
+    const info = port.getInfo?.() ?? {};
+    if (info.bluetoothServiceClassId !== undefined)
+        return offersSerialPortProfile(info.bluetoothServiceClassId);
+    return info.usbVendorId === undefined && info.usbProductId === undefined;
+}
+/**
+ * The Shimmer serial ports this page is already allowed to open, with no chooser: those that offer
+ * SPP, and those that say nothing of themselves (Chrome on Windows). Chrome remembers a port a person
+ * picked, for that site and that browser profile, until it is forgotten. Web Serial gives no device
+ * name, so with more than one allowed, which is which is not known.
+ */
+export async function allowedSerialPorts(serial = globalThis.navigator?.serial) {
+    if (!serial?.getPorts)
+        return [];
+    return (await serial.getPorts()).filter(mayBeBluetoothClassic);
+}
+/**
+ * Opens the browser's chooser for a Shimmer's Bluetooth Classic serial port. It lists every serial
+ * port (`SHIMMER_SERIAL_REQUEST_OPTIONS`), so the person picks the sensor's. Call it from a click:
+ * Web Serial asks for a user's gesture.
+ */
+export function requestSerialPort(serial = globalThis.navigator?.serial) {
+    if (!serial)
+        return Promise.reject(new Error("this browser has no Web Serial: use Chrome or Edge"));
+    return serial.requestPort(SHIMMER_SERIAL_REQUEST_OPTIONS);
+}
+/** The baud rate is the serial port's, not the radio's: Bluetooth Classic ignores it. */
+const BAUD_RATE = 115200;
+/**
+ * `port` as a `Link`. The computer makes the Bluetooth connection as the port opens, so opening can
+ * take seconds, and fails if the sensor is off or holds another link.
+ */
+export class SerialLink {
+    name;
+    description = "Classic";
+    port;
+    timeoutMs;
+    reader = null;
+    writer = null;
+    opened = false;
+    closed = false;
+    constructor(port, options = {}) {
+        this.port = port;
+        this.name = options.name ?? "Bluetooth Classic";
+        this.timeoutMs = options.timeoutMs ?? 20000;
+    }
+    async open(onBytes, onLost) {
+        if (this.opened)
+            throw new Error("a link is opened once");
+        this.opened = true;
+        const port = this.port;
+        let timer;
+        try {
+            await Promise.race([
+                port.open(this.openOptions()),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`the serial port did not open within ${this.timeoutMs / 1000} s`)), this.timeoutMs);
+                }),
+            ]);
+        }
+        catch (e) {
+            await port.close().catch(() => { });
+            throw e;
+        }
+        finally {
+            clearTimeout(timer);
+        }
+        // Some serial stacks cannot set the control lines, and a Bluetooth link does not need them.
+        await port.setSignals?.(this.signals()).catch(() => { });
+        if (!port.readable || !port.writable) {
+            await port.close().catch(() => { });
+            throw new Error("the serial port opened without its streams");
+        }
+        if (this.closed) {
+            await port.close().catch(() => { });
+            throw new Error("the link was closed while it opened");
+        }
+        const reader = port.readable.getReader();
+        const writer = port.writable.getWriter();
+        this.reader = reader;
+        this.writer = writer;
+        const lost = (reason) => {
+            if (this.closed)
+                return;
+            this.closed = true;
+            writer.releaseLock();
+            void port.close().catch(() => { });
+            onLost(reason);
+        };
+        void (async () => {
+            try {
+                for (;;) {
+                    const { value, done } = await reader.read();
+                    if (done)
+                        break;
+                    if (value?.length && !this.closed)
+                        onBytes(value);
+                }
+                lost("the serial port closed");
+            }
+            catch (e) {
+                lost(`the serial port failed: ${e instanceof Error ? e.message : String(e)}`);
+            }
+            finally {
+                reader.releaseLock();
+            }
+        })();
+    }
+    /** How the port is opened: Bluetooth Classic ignores the rate. */
+    openOptions() {
+        return { baudRate: BAUD_RATE };
+    }
+    /** The control lines once it is open: DTR and RTS asserted, as the Python host's serial port has
+     * them. */
+    signals() {
+        return { dataTerminalReady: true, requestToSend: true };
+    }
+    write(bytes) {
+        if (this.closed)
+            return Promise.reject(new Error("the link is closed"));
+        if (!this.writer)
+            return Promise.reject(new Error("the link is not open"));
+        return this.writer.write(bytes);
+    }
+    /** The port's USB ids, as Web Serial gives them (`usbHintOf` takes this link). */
+    getInfo() {
+        return this.port.getInfo?.() ?? {};
+    }
+    async close() {
+        if (this.closed)
+            return;
+        this.closed = true;
+        // Still opening: open() sees `closed` and closes the port.
+        if (!this.reader || !this.writer)
+            return;
+        await this.reader.cancel().catch(() => { });
+        this.writer.releaseLock();
+        await this.port.close().catch(() => { });
+    }
+}
+/**
+ * How a port that speaks the dock protocol is opened (bindings/HOST.md, the USB link): 115200 baud,
+ * 8 data bits, no parity, 1 stop bit, no flow control, as Consensys opens a dock's port
+ * (BasicDock.initialiseDock, SHIMMER_UART_BAUD_RATES.SHIMMER3_DOCKED, through SerialPortCommJssc)
+ * and both firmwares run their dock UART. A Shimmer3R's USB-C port is a CDC-ACM port, which ignores
+ * the rate.
+ */
+export const DOCK_SERIAL_OPTIONS = {
+    baudRate: 115200,
+    dataBits: 8,
+    stopBits: 1,
+    parity: "none",
+    flowControl: "none",
+};
+/** FTDI's USB vendor ID: a Shimmer3's dock (an FT2232, 0403:6010) and a base (an FT4232H, 0403:6011). */
+export const FTDI_USB_VENDOR_ID = 0x0403;
+/**
+ * Whether Consensys asserts DTR on a port that speaks the dock protocol, from the port's USB vendor:
+ * not on an FTDI port, a Shimmer3's dock or a base's command port or Shimmer UART (SerialPortCommJssc's
+ * default, and SmartDockUart's setParams); yes on any other, a Shimmer3R's USB-C port
+ * (BasicDock.initialiseDock, setDtrOnConnect for a Shimmer3R). A port that gives no USB vendor is
+ * taken for a Shimmer3R's.
+ */
+export function dockDataTerminalReady(port) {
+    return port.getInfo?.().usbVendorId !== FTDI_USB_VENDOR_ID;
+}
+/**
+ * The ports this page is already allowed to open that are not a Bluetooth device's: a Shimmer3R's
+ * USB-C port, or a dock's.
+ */
+export async function allowedUsbSerialPorts(serial = globalThis.navigator?.serial) {
+    if (!serial?.getPorts)
+        return [];
+    return (await serial.getPorts()).filter((p) => p.getInfo?.().bluetoothServiceClassId === undefined);
+}
+/**
+ * Opens the browser's chooser for a USB serial port: a Shimmer3R's USB-C port, or a dock's. Call it
+ * from a click.
+ */
+export function requestUsbSerialPort(serial = globalThis.navigator?.serial) {
+    if (!serial)
+        return Promise.reject(new Error("this browser has no Web Serial: use Chrome or Edge"));
+    return serial.requestPort();
+}
+/**
+ * A port that speaks the dock protocol, as a `Link` (bindings/HOST.md, the USB link): a Shimmer3R's
+ * USB-C port, or a Shimmer3 in its dock. It moves bytes as `SerialLink` does; the dock protocol is
+ * `DockProtocol`'s. A USB port opens at once or fails at once.
+ */
+export class UsbSerialLink extends SerialLink {
+    description = "USB";
+    dataTerminalReady;
+    constructor(port, options = {}) {
+        super(port, { name: options.name ?? "USB", timeoutMs: options.timeoutMs ?? 5000 });
+        this.dataTerminalReady = options.dataTerminalReady ?? dockDataTerminalReady(port);
+    }
+    openOptions() {
+        return DOCK_SERIAL_OPTIONS;
+    }
+    signals() {
+        return { dataTerminalReady: this.dataTerminalReady, requestToSend: true };
+    }
+}
+/**
+ * For `requestPort`: a Base6's or a Base15's ports. A base is an FTDI FT4232H, USB 0403:6011, as
+ * Consensys finds one (HwDriverShimmerDeviceDetails.COMP_DEV_BASE), with four serial ports, one per
+ * channel: A the base's bootloader, B its command port, C the Shimmer's bootloader and D the
+ * Shimmer's UART (DeviceInfoWin.findMatchingCompositeSubDevices, by interface MI_00 to MI_03).
+ * Web Serial gives a port's USB ids but not its channel, so the chooser lists all four, and the
+ * person picks B, then D (bindings/HOST.md, the base's link).
+ */
+export const SMARTDOCK_SERIAL_REQUEST_OPTIONS = {
+    filters: [{ usbVendorId: 0x0403, usbProductId: 0x6011 }],
+};
+/**
+ * Opens the browser's chooser for one of a base's ports: its command port, or the Shimmer's UART.
+ * Open either as a `UsbSerialLink`, which leaves DTR deasserted on a base's FTDI ports, as Consensys
+ * opens both (SmartDockUart's setParams, and SerialPortCommJssc's default for the Shimmer's UART).
+ * Call it from a click.
+ */
+export function requestSmartDockPort(serial = globalThis.navigator?.serial) {
+    if (!serial)
+        return Promise.reject(new Error("this browser has no Web Serial: use Chrome or Edge"));
+    return serial.requestPort(SMARTDOCK_SERIAL_REQUEST_OPTIONS);
+}
+/**
+ * How a NeuroLynQ Span's port is opened (bindings/HOST.md, the Span's link): 230400 baud, 8 data
+ * bits, no parity, 1 stop bit, no flow control, as the NeuroLynQ application opens it
+ * (SpanComms.createSpanCommsInterface, SHIMMER_UART_BAUD_RATES.SPAN, through SerialPortCommJssc).
+ * The nRF52840 Span's port is a CDC-ACM port, which ignores the rate.
+ */
+export const SPAN_SERIAL_OPTIONS = {
+    baudRate: 230400,
+    dataBits: 8,
+    stopBits: 1,
+    parity: "none",
+    flowControl: "none",
+};
+/**
+ * A Span's USB ids. An SR9 is an FTDI FT2232H, 0403:6010, with two ports, the second the Span's
+ * (Span.mSpanUARTComPort); a Shimmer3's dock is the same chip, so a chooser filtered on it lists
+ * both. The nRF52840 Span is one CDC port, 1915:5210, a product ID its firmware chose under Nordic's
+ * vendor ID that is not yet allocated (verisense-firmware SR9_SPAN_NRF52840, span_config.h), so it
+ * changes once one is.
+ */
+export const SPAN_USB_IDS = {
+    SR9: { usbVendorId: FTDI_USB_VENDOR_ID, usbProductId: 0x6010 },
+    NRF52840: { usbVendorId: 0x1915, usbProductId: 0x5210 },
+};
+/** For `requestPort`: an SR9's ports, and the nRF52840 Span's. */
+export const SPAN_SERIAL_REQUEST_OPTIONS = {
+    filters: [SPAN_USB_IDS.SR9, SPAN_USB_IDS.NRF52840],
+};
+/**
+ * Why `port` is not a Span's, or null if it may be one. A port on Nordic's vendor ID with another
+ * product ID is a Verisense's (its application, 1915:520F, or its bootloader, 1915:521F), and a '$'
+ * sent to a Verisense reads as a write to its operational configuration; so that is refused before
+ * anything is sent. A Bluetooth port is not a Span's either, and nor is a port that gives no USB
+ * ids: a Span is always on USB, and such a port may be a Verisense's.
+ */
+export function notASpanPort(port) {
+    const info = port.getInfo?.() ?? {};
+    if (info.bluetoothServiceClassId !== undefined)
+        return "a Bluetooth serial port is not a Span's";
+    if (info.usbVendorId === undefined || info.usbProductId === undefined) {
+        return "the port gives no USB ids, and a Span's always has them: it may be a Verisense's, which would read a Span's request as a write to its configuration";
+    }
+    const nordic = SPAN_USB_IDS.NRF52840;
+    if (info.usbVendorId === nordic.usbVendorId && info.usbProductId !== nordic.usbProductId) {
+        const product = info.usbProductId?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
+        return `USB 1915:${product} is a Nordic device that is not a Span (a Verisense, say), which would read a Span's request as a write to its configuration`;
+    }
+    return null;
+}
+/** The Span ports this page is already allowed to open: those with an SR9's or the nRF52840 Span's
+ * USB ids. An SR9 gives two, and only the second is the Span's. */
+export async function allowedSpanPorts(serial = globalThis.navigator?.serial) {
+    if (!serial?.getPorts)
+        return [];
+    const isSpan = (p) => {
+        const info = p.getInfo?.() ?? {};
+        return SPAN_SERIAL_REQUEST_OPTIONS.filters.some((f) => f.usbVendorId === info.usbVendorId && f.usbProductId === info.usbProductId);
+    };
+    return (await serial.getPorts()).filter(isSpan);
+}
+/** Opens the browser's chooser for a Span's port (`SPAN_SERIAL_REQUEST_OPTIONS`); on an SR9, pick
+ * the second of its two. Call it from a click. */
+export function requestSpanPort(serial = globalThis.navigator?.serial) {
+    if (!serial)
+        return Promise.reject(new Error("this browser has no Web Serial: use Chrome or Edge"));
+    return serial.requestPort(SPAN_SERIAL_REQUEST_OPTIONS);
+}
+/**
+ * A NeuroLynQ Span's port, as a `Link` for `SpanSession` (bindings/HOST.md, the Span's link):
+ * `SPAN_SERIAL_OPTIONS`, RTS asserted and DTR deasserted, as the NeuroLynQ application opens it
+ * (setRtsOnConnect true, setDtrOnConnect false). It refuses, before sending anything, a port that
+ * `notASpanPort` says is not a Span's.
+ */
+export class SpanSerialLink extends SerialLink {
+    description = "USB";
+    refusal;
+    constructor(port, options = {}) {
+        super(port, { name: options.name ?? "Span", timeoutMs: options.timeoutMs ?? 5000 });
+        this.refusal = notASpanPort(port);
+    }
+    open(onBytes, onLost) {
+        if (this.refusal !== null)
+            return Promise.reject(new Error(`not opened: ${this.refusal}`));
+        return super.open(onBytes, onLost);
+    }
+    openOptions() {
+        return SPAN_SERIAL_OPTIONS;
+    }
+    signals() {
+        return { dataTerminalReady: false, requestToSend: true };
+    }
+}
+/**
+ * A NeuroLynQ node's USB ids. A ShimmerGQ's dock is an FTDI FT2232H, 0403:6010 (the same chip as an
+ * SR9 Span and a Shimmer3's dock), whose second port is the node's. A Verisense running NeuroLynQ's
+ * node firmware keeps the Verisense's own application id, 1915:520F, so a stock Verisense and a node
+ * are told apart only by what they answer (`NodeSerialLink`).
+ */
+export const NODE_USB_IDS = {
+    GQ_DOCK: { usbVendorId: FTDI_USB_VENDOR_ID, usbProductId: 0x6010 },
+    VERISENSE: { usbVendorId: 0x1915, usbProductId: 0x520f },
+};
+/** For `requestPort`: a ShimmerGQ dock's ports, and a Verisense's. */
+export const NODE_SERIAL_REQUEST_OPTIONS = {
+    filters: [NODE_USB_IDS.GQ_DOCK, NODE_USB_IDS.VERISENSE],
+};
+/** Opens the browser's chooser for a node's port (`NODE_SERIAL_REQUEST_OPTIONS`); on a ShimmerGQ's
+ * dock, pick the second of its two. Call it from a click. */
+export function requestNodePort(serial = globalThis.navigator?.serial) {
+    if (!serial)
+        return Promise.reject(new Error("this browser has no Web Serial: use Chrome or Edge"));
+    return serial.requestPort(NODE_SERIAL_REQUEST_OPTIONS);
+}
+/** Why a probe's result is not a node, or null for a node: a ShimmerGQ, or a Verisense running
+ * NeuroLynQ's node firmware. */
+function notANode(result) {
+    switch (result.role) {
+        case "gq":
+        case "verisense-neurolynq":
+            return null;
+        case "verisense-native":
+            return "this Verisense answered its own status read, so it runs the Verisense firmware, not NeuroLynQ's node firmware, and would read a node request as a write to its configuration";
+        case "verisense-dfu":
+            return "USB 1915:521F is a Verisense's bootloader, which is sent nothing";
+        case "span":
+            return "a NeuroLynQ Span answered, not a node (open it with SpanSerialLink)";
+        case "silent":
+            return "nothing answered: no node is on this port (on a ShimmerGQ's dock, choose the second of its two ports)";
+        case "unknown":
+            return `a device that is not a NeuroLynQ node answered (${result.steps.at(-1)?.note ?? "no READ VER reply"})`;
+    }
+}
+/**
+ * A NeuroLynQ node's port, as a `Link` for `NodeSession` (bindings/HOST.md, the node's link):
+ * `DOCK_SERIAL_OPTIONS` with DTR and RTS asserted. Before it opens for the session, it runs the
+ * library's probe (`probePort`'s, C ABI 42) on the port, and opens only for a ShimmerGQ or a
+ * Verisense running NeuroLynQ's node firmware. On Nordic's vendor ID, and on a port with no ids,
+ * the Verisense's own status read goes first, for `PROBE_TIMEOUT_MS` at least: a stock Verisense
+ * answers it, and would read the dock protocol's '$' as a write to its configuration, so the link
+ * refuses to open; the node firmware stays silent, and READ VER follows (verisense-firmware
+ * `docs/VERISENSE_NEUROLYNQ_DOCK_PROTOCOL.md`, §1). A node's power-on frame as the port opens is
+ * passed over. A Verisense's bootloader is sent nothing, and a Span, a silent port and any other
+ * device are refused. A refused port is closed, as is one whose write fails or is not taken within
+ * `PROBE_WRITE_MS`. A Bluetooth port is refused unopened.
+ */
+export class NodeSerialLink extends SerialLink {
+    description = "USB";
+    lib;
+    nodePort;
+    constructor(lib, port, options = {}) {
+        super(port, { name: options.name ?? "node", timeoutMs: options.timeoutMs ?? 5000 });
+        this.lib = lib;
+        this.nodePort = port;
+    }
+    async open(onBytes, onLost) {
+        const info = this.nodePort.getInfo?.() ?? {};
+        if (info.bluetoothServiceClassId !== undefined)
+            throw new Error("not opened: a Bluetooth serial port is not a node's");
+        let probe = null;
+        let probing = true;
+        let lostFirst = null;
+        await super.open((bytes) => {
+            if (probing)
+                probe?.receive(bytes);
+            else
+                onBytes(bytes);
+        }, (reason) => {
+            if (!probing)
+                onLost(reason);
+            else if (probe)
+                probe.lost(reason);
+            else
+                lostFirst = reason;
+        });
+        try {
+            if (lostFirst !== null)
+                throw new Error(`the port went: ${lostFirst}`);
+            probe = startProbe(this.lib, (bytes) => this.write(bytes), {
+                usb: { vendorId: info.usbVendorId, productId: info.usbProductId },
+            });
+            const why = notANode(await probe.result);
+            if (why !== null)
+                throw new Error(why);
+        }
+        catch (e) {
+            await this.close();
+            throw new Error(`not opened: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+        }
+        finally {
+            probing = false;
+        }
+    }
+    openOptions() {
+        return DOCK_SERIAL_OPTIONS;
+    }
+    signals() {
+        return { dataTerminalReady: true, requestToSend: true };
+    }
+}
+//# sourceMappingURL=serial.js.map

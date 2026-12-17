@@ -8,10 +8,10 @@
  * `?engine=core` overrides it, and so does `?engine-sdk` or `?engine-core`.
  *
  * The library is loaded on demand, so a page on the web SDK never fetches it.
- * Its build lives in `vendor/host-core/`, which `sync-host-core.ps1` fills
- * from a shimmer-host-core checkout. A library that won't load leaves the page
- * on the web SDK, saying so, and a build that isn't on the server at all
- * (`HostCoreMissingError`) is told apart from one that failed.
+ * Its build is committed in `vendor/host-core/`, which `sync-host-core.ps1`
+ * fills from shimmer-host-core's main branch. A library that won't load leaves
+ * the page on the web SDK, saying so, and a build that isn't on the server at
+ * all (`HostCoreMissingError`) is told apart from one that failed.
  */
 
 const VENDOR = new URL("../../vendor/host-core/", import.meta.url);
@@ -19,11 +19,10 @@ const VENDOR = new URL("../../vendor/host-core/", import.meta.url);
 /** The engine a page gets when neither the URL nor a standing choice names
  * one: "core" (shimmer-host-core) or "sdk" (the web SDK).
  *
- * The web SDK for now. The library's build (`vendor/host-core/`) is
- * git-ignored while shimmer-host-core is private, so the published page has
- * no host-core to run. This becomes "core" in the commit that adds that build
- * (DEV-1647), together with verify.mjs's default-engine check. */
-export const DEFAULT_ENGINE = "sdk";
+ * shimmer-host-core, since its build was committed beside the page
+ * (DEV-1647). verify.mjs's default-engine check pins it, so a change here is
+ * made on purpose. */
+export const DEFAULT_ENGINE = "core";
 
 /** The developer's standing choice, for a harness that builds its own URLs
  * (verify.mjs): `localStorage["shimmerCapture.engine"] = "core"`. */
@@ -188,9 +187,8 @@ export function hostCoreVersion(hostCore) {
 
 /**
  * The library's build isn't on this server: `vendor/host-core/` answers
- * 404. Not a fault in the library. The published page doesn't carry the build
- * until shimmer-host-core is public, and a local checkout has it only after
- * `sync-host-core.ps1`.
+ * 404. Not a fault in the library: a copy of the page served without its
+ * `vendor/` folder, or a branch from before the build was committed.
  */
 export class HostCoreMissingError extends Error {
   constructor() {
@@ -233,15 +231,23 @@ export function loadHostCore() {
   loading ??= (async () => {
     const t0 = performance.now();
     /* Asked first, so a missing build is told apart from a broken one,
-       and the three imports below aren't three failed requests. */
+       and the imports below aren't five failed requests. */
     if (!(await hostCoreAvailable())) throw new HostCoreMissingError();
-    /* `web` is the binding's browser links: the Bluetooth module update runs
-       over its BleLink's update channel (client.js). */
-    const [api, wasm, web] = await Promise.all([
+    /* The library has a module per product family. The page drives two: the
+       Shimmer3 and Shimmer3R (logandstream.js: ShimmerSession, DockSession and
+       the decoders for their events) and the Bluetooth module's update
+       (if820.js: its GATT service). The adapters read every name from `api`,
+       the root's and those two families' together. `web` is the binding's
+       browser links: the Bluetooth module update runs over its BleLink's
+       update channel (client.js). */
+    const [root, logandstream, if820, wasm, web] = await Promise.all([
       import(new URL("index.js", VENDOR).href),
+      import(new URL("logandstream.js", VENDOR).href),
+      import(new URL("if820.js", VENDOR).href),
       import(new URL("wasm.js", VENDOR).href),
       import(new URL("web.js", VENDOR).href),
     ]);
+    const api = { ...root, ...logandstream, ...if820 };
     const res = await fetch(new URL("shimmer_host_core.wasm", VENDOR));
     if (!res.ok) {
       throw new Error(

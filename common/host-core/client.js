@@ -680,10 +680,11 @@ export class HostCoreShimmerClient {
   }
 
   async runDataRateTest(durationMs = 5000, onProgress) {
-    const { EventType } = this._api;
+    const { EventType, DataRate } = this._api;
     const off = this._listen((e) => {
       if (e.type === EventType.DATA_RATE_PROGRESS) {
-        onProgress?.(e.dataRate.bytes, e.dataRate.elapsedMs);
+        const rate = DataRate.of(e);
+        onProgress?.(rate.bytes, rate.elapsedMs);
       }
     });
     try {
@@ -1735,7 +1736,9 @@ export class HostCoreShimmerClient {
   }
 
   _onEvent(e) {
-    const { EventType } = this._api;
+    /* An event carries the C ABI's values; the family's decoders read them
+       (DeviceStatus.of, EventRecord.of), as the library's own session does. */
+    const { EventType, DeviceStatus, EventRecord } = this._api;
     if (this._listeners) for (const l of this._listeners) l(e);
     if (e.type === EventType.DISCARDED && this._inHandshake) {
       /* What the handshake went on without, such as the pressure sensor's
@@ -1747,8 +1750,9 @@ export class HostCoreShimmerClient {
          says whether the device's clock was ever set. A clock never set
          anchors no stream (frames.js, createTimeline), as in the web SDK and
          the library's own timeline. */
-      if (typeof e.status?.rtcSet === "boolean") {
-        this._timeline.setClockSet(e.status.rtcSet);
+      const status = DeviceStatus.of(e);
+      if (typeof status?.rtcSet === "boolean") {
+        this._timeline.setClockSet(status.rtcSet);
       }
       /* The page's handler is for news, as the web SDK's is: a status the
          firmware pushed unasked, or a keep-alive read's that changed. Not the
@@ -1759,20 +1763,20 @@ export class HostCoreShimmerClient {
          change alone to go by. */
       const p = this.session.protocol;
       const pushed = "statusPushed" in p ? p.statusPushed : null;
-      const key = JSON.stringify(e.status);
+      const key = JSON.stringify(status);
       const changed =
         this._lastStatusKey !== undefined && key !== this._lastStatusKey;
       this._lastStatusKey = key;
       const news = pushed === true || (changed && this._statusReads === 0);
       if (news) {
         try {
-          this.onDeviceStatus?.({ ...e.status, raw: this._statusBytes() });
+          this.onDeviceStatus?.({ ...status, raw: this._statusBytes() });
         } catch {
           /* the page's handler */
         }
       }
     } else if (e.type === EventType.EVENT_RECORD && this.onEventRecord) {
-      const r = e.record;
+      const r = EventRecord.of(e);
       const IN = this._sdk.EVENT_INPUT ?? { BUTTON: 0x01, TTL: 0x02 };
       this.onEventRecord({
         type: r.kind,
