@@ -48,6 +48,14 @@ surface on the library's `ShimmerSession`, `dock-client.js` the dock client's on
 its `DockSession`, and anything they cannot do throws a `HostCoreGapError` that
 `window.__hostCoreGaps()` counts.
 
+On host-core the Configure tab edits through the library's `Configuration`
+(DEV-1797). `common/host-core/config-edit.js` joins the form's fields and sensor
+boxes to the library's settings and sensors, keeps the page's own labels, and
+names the fields that stay on the web SDK's codec and why (`NOT_ON_HOST_CORE`).
+`node common/dev/config-parity.mjs <cdpPort>` makes every edit the tab offers on
+eight device shapes and fails on any image that differs from the library's for
+the same edit; run it after changing that join or the tab's rules.
+
 The header's engine indicator reads `Engine:` and the running engine's own
 version (DEV-1782). On host-core its tooltip adds the ABI version, read from the
 library, and the commit from `vendor/host-core/source.json`. The web SDK has no
