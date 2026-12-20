@@ -8613,6 +8613,41 @@ check(
   JSON.stringify(evtBoard),
 );
 
+/* Firmware that writes event files, on a card that has never had one: no
+   events/ folder, so its listing is FatFs FR_NO_PATH. That is the normal state
+   of such a card, and the SD tab lists the data files and says nothing about
+   it. On the host-core engine the listing lost the firmware's status, so the
+   tab logged a failed listing (DEV-1806). */
+await goto(`${BASE}?mock=1&events=1&sdCompanions=0`);
+check(
+  "connect to a sensor with the event channel whose card has no events folder",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const evtSdNone = await evaluate(
+  MEMFS +
+    `
+  document.querySelector('.tabs [data-tab="tabSd"]').click();
+  await window.sdBrowser.refresh();
+  await new Promise(r => requestAnimationFrame(() => setTimeout(r, 60)));
+  const failed = [...document.querySelectorAll('#log .log-line')].map(l => l.textContent)
+    .filter(l => /Listing the .* failed/.test(l));
+  return {
+    rows: document.querySelectorAll('[data-sd-role="tree"] > ul > li').length,
+    stats: window.__sdStats(),
+    failed,
+    cardDirs: window.mockTransport.sdCard.dirs,
+  };
+`,
+);
+check(
+  "a card with no events folder lists its data files and logs no failed listing",
+  evtSdNone.rows === 2 &&
+    evtSdNone.stats.files === "5" &&
+    evtSdNone.failed.length === 0 &&
+    !evtSdNone.cardDirs.some((d) => d.startsWith("events")),
+  JSON.stringify(evtSdNone),
+);
+
 // ===========================================================================
 // Shimmer3R audio recording and configuration byte 233 (DEV-99), on a mock
 // whose firmware records audio (`&audio=1`, which reports v1.01.025 as those
