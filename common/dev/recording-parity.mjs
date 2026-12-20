@@ -375,7 +375,14 @@ const SHAPES = [
     known: {
       columns: /^MAG_[XYZ]_CAL$/,
       maxRel: 0.01,
-      why: "an old-IMU Shimmer3's default magnetometer calibration differs between the engines by under 1 %, as it did before this change (the library is held to the Java driver's)",
+      /* The mock's configuration gives an old-IMU Shimmer3 mag range 0, which
+         is not a LSM303DLHC range. The library, as the Java driver does,
+         decodes that magnetometer with range 1's calibration whatever the
+         range, so it takes the mock's range-1 dump record (1104, 1098, 981);
+         the web SDK looks the dump up at range 0, finds nothing, and falls
+         back to range 1's default (1100, 1100, 980). The web SDK is the one
+         that is wrong here. */
+      why: "an old-IMU Shimmer3's magnetometer at mag range 0: the library decodes it with the unit's range-1 calibration record, as the Java driver does, and the web SDK with range 1's default, under 1 % apart; a web SDK defect, there before this change",
     },
     mock: {
       rateHz: 512,
