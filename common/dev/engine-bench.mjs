@@ -53,7 +53,14 @@ const { HostCoreShimmerClient } = await import(
   pathUrl("common/host-core/client.js")
 );
 const { createEngineMeter } = await import(pathUrl("common/engine-meter.js"));
-const api = await import(pathUrl("vendor/host-core/index.js"));
+/* The library has a module per product family (DEV-1737): the root, the
+   Shimmer3/3R family (ShimmerSession) and the Bluetooth module's, merged as
+   common/host-core/load.js merges them for the page. */
+const api = {
+  ...(await import(pathUrl("vendor/host-core/index.js"))),
+  ...(await import(pathUrl("vendor/host-core/logandstream.js"))),
+  ...(await import(pathUrl("vendor/host-core/if820.js"))),
+};
 const { loadWasm } = await import(pathUrl("vendor/host-core/wasm.js"));
 const wasmBytes = await readFile(
   path.join(root, "vendor/host-core/shimmer_host_core.wasm"),
