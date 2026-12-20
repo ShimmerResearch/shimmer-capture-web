@@ -29,7 +29,8 @@
  * `SHIMMER3_GATT`) and its names (`isShimmer`).
  */
 export { LogAndStreamProtocol } from "./logandstream/protocol.js";
-export { Configuration, audioModeRecordsSpeech, buttonLoggingOptions, canRecordPressesWith, joinButtonMode, splitButtonMode, withPressRecording, } from "./logandstream/configuration.js";
+export { Configuration, audioModeRecordsSpeech, buttonLoggingOptions, canRecordPressesWith, joinButtonMode, soundLevelSupportedByReadback, splitButtonMode, withPressRecording, } from "./logandstream/configuration.js";
+export { Imu, calibrationDefaults, calibrationDumpBytes, calibrationRecord, defaultCalibration, parseCalibrationDump, parseCalibrationRecord, } from "./logandstream/calibrationCodecs.js";
 export { DockProtocol, EXPANSION_BOARD_MEMORY_SIZE, NAME_RECORD_OFFSET, NAME_RECORD_SIZE } from "./logandstream/dock.js";
 export { DockSession } from "./logandstream/dockSession.js";
 export { srBoards } from "./logandstream/expansionBoard.js";

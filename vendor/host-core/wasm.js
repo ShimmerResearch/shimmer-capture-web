@@ -558,6 +558,80 @@ export class WasmCore {
     logandstreamAudioModeRecordsSpeech(value) {
         return this.x.shimmer_host_core_logandstream_audio_mode_records_speech(value);
     }
+    logandstreamConfigBoardSupport(c) {
+        return this.x.shimmer_host_core_logandstream_config_board_support(c);
+    }
+    logandstreamConfigButtonLogModeBehaviour(c) {
+        return this.x.shimmer_host_core_logandstream_config_button_log_mode_behaviour(c);
+    }
+    logandstreamSoundLevelSupportedByReadback(written, readBack) {
+        return this.x.shimmer_host_core_logandstream_sound_level_supported_by_readback(written, readBack);
+    }
+    logandstreamConfigDefaultText(c, key) {
+        return this.withText(key, (k) => this.text(this.x.shimmer_host_core_logandstream_config_default_text(c, k)));
+    }
+    logandstreamConfigBlank(c) {
+        return this.x.shimmer_host_core_logandstream_config_blank(c);
+    }
+    logandstreamCalibrationCodecNew() {
+        return this.x.shimmer_host_core_logandstream_calibration_codec_new();
+    }
+    logandstreamCalibrationCodecFree(c) {
+        this.x.shimmer_host_core_logandstream_calibration_codec_free(c);
+    }
+    logandstreamCalibrationCodecParseDump(c, data) {
+        return this.withBytes(data, (ptr, len) => this.x.shimmer_host_core_logandstream_calibration_codec_parse_dump(c, ptr, len));
+    }
+    logandstreamCalibrationCodecStartDump(c, hardwareVersion, firmwareIdentifier, firmwareMajor, firmwareMinor, firmwareInternal) {
+        return this.x.shimmer_host_core_logandstream_calibration_codec_start_dump(c, hardwareVersion, firmwareIdentifier, firmwareMajor, firmwareMinor, firmwareInternal);
+    }
+    logandstreamCalibrationCodecDumpHeader(c) {
+        return this.doublesOut(this.x.shimmer_host_core_logandstream_calibration_codec_dump_header(c, this.scratch));
+    }
+    logandstreamCalibrationCodecRecordCount(c) {
+        return this.x.shimmer_host_core_logandstream_calibration_codec_record_count(c);
+    }
+    logandstreamCalibrationCodecRecordSensorId(c, i) {
+        return this.x.shimmer_host_core_logandstream_calibration_codec_record_sensor_id(c, i);
+    }
+    logandstreamCalibrationCodecRecordRange(c, i) {
+        return this.x.shimmer_host_core_logandstream_calibration_codec_record_range(c, i);
+    }
+    logandstreamCalibrationCodecRecordTime(c, i) {
+        return this.bytesOut(this.x.shimmer_host_core_logandstream_calibration_codec_record_time(c, i, this.scratch));
+    }
+    logandstreamCalibrationCodecRecordBytes(c, i) {
+        return this.bytesOut(this.x.shimmer_host_core_logandstream_calibration_codec_record_bytes(c, i, this.scratch));
+    }
+    logandstreamCalibrationCodecAddRecord(c, sensorId, range, time, data) {
+        return this.withBytes(time, (timePtr, timeLen) => this.withBytes(data, (dataPtr, dataLen) => this.x.shimmer_host_core_logandstream_calibration_codec_add_record(c, sensorId, range, timePtr, timeLen, dataPtr, dataLen)));
+    }
+    logandstreamCalibrationCodecDump(c) {
+        return this.bytesOut(this.x.shimmer_host_core_logandstream_calibration_codec_dump(c, this.scratch));
+    }
+    logandstreamCalibrationCodecParseRecord(c, data, sensitivityScale) {
+        return this.withBytes(data, (ptr, len) => this.doublesOut(this.x.shimmer_host_core_logandstream_calibration_codec_parse_record(c, ptr, len, sensitivityScale, this.scratch)));
+    }
+    logandstreamCalibrationCodecRecord(c, offset, sensitivity, alignment, sensitivityScale) {
+        const values = [...Array.from(offset), ...Array.from(sensitivity), ...Array.from(alignment)];
+        const [s, a] = [8 * offset.length, 8 * (offset.length + sensitivity.length)];
+        return this.withDoubles(values, (ptr) => this.bytesOut(this.x.shimmer_host_core_logandstream_calibration_codec_record(c, ptr, ptr + s, ptr + a, sensitivityScale, this.scratch)));
+    }
+    logandstreamCalibrationCodecDefault(c, imu, sensorId, range) {
+        return this.doublesOut(this.x.shimmer_host_core_logandstream_calibration_codec_default(c, imu, sensorId, range, this.scratch));
+    }
+    logandstreamDefaultCalibrationRanges(imu, sensorId) {
+        return this.x.shimmer_host_core_logandstream_default_calibration_ranges(imu, sensorId) >>> 0;
+    }
+    logandstreamDefaultCalibrationRange(imu, sensorId, range) {
+        return this.x.shimmer_host_core_logandstream_default_calibration_range(imu, sensorId, range);
+    }
+    logandstreamCalibrationSensitivityScale(sensorId) {
+        return this.x.shimmer_host_core_logandstream_calibration_sensitivity_scale(sensorId);
+    }
+    logandstreamCalibrationUnit(sensorId) {
+        return this.text(this.x.shimmer_host_core_logandstream_calibration_unit(sensorId));
+    }
     logandstreamButtonModeRecordsPresses(raw) {
         return this.x.shimmer_host_core_logandstream_button_mode_records_presses(raw);
     }

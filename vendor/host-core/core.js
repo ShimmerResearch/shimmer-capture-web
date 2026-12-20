@@ -5,7 +5,7 @@
  * engine's memory.
  */
 /** The ABI version this binding is written for: SHIMMER_HOST_CORE_ABI_VERSION. */
-export const ABI_VERSION = 44;
+export const ABI_VERSION = 46;
 /** What `device` returns: SHIMMER_DEVICE_HARDWARE_VERSION to SHIMMER_LOGANDSTREAM_DEVICE_EXPANSION_BOARD_SPECIAL,
  * 1 to 8 in this order. */
 export const DEVICE_ITEMS = 8;

@@ -1,9 +1,9 @@
 {
     "version":  "0.1.0",
-    "abi":  44,
-    "commit":  "d90ba90a3764ae85d59b8a2b6d9cdd2b6579dc74",
+    "abi":  46,
+    "commit":  "2fa7053716b7fca7ff39a9031612fb5a3c5a0488",
     "dirty":  false,
     "published":  true,
-    "branch":  "HEAD",
-    "synced":  "2026-12-17T16:15:02Z"
+    "branch":  "main",
+    "synced":  "2026-12-20T08:30:50Z"
 }
