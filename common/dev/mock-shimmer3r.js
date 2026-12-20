@@ -2087,22 +2087,25 @@ export function createMockShimmer3RTransport(opts = {}) {
   }
 
   /**
-   * INQUIRY_RESPONSE, Shimmer3R layout:
-   *   [0x02][divisor u16 LE][7 config bytes][nCh][bufSize][channel IDs…]
-   * The 7-byte config word is what distinguishes this from a Shimmer3's
-   * 4-byte one, and is why the two clients cannot share an inquiry parser.
+   * INQUIRY_RESPONSE:
+   *   [0x02][divisor u16 LE][config bytes][nCh][bufSize][channel IDs…]
+   * A Shimmer3R sends 7 config bytes and a Shimmer3 4, which is why a host
+   * reads the hardware version before the inquiry. This mock sent the
+   * Shimmer3R's 7 for a Shimmer3 too until DEV-1803, so no host found a
+   * Shimmer3's channels in it.
    */
   function inquiryResponse() {
     const ids = channelIds();
     const divisor = Math.max(1, Math.round(SAMPLING_CLOCK_HZ / state.rateHz));
-    const out = new Uint8Array(12 + ids.length);
+    const config = hardwareVersion === 3 ? 4 : 7;
+    const out = new Uint8Array(5 + config + ids.length);
     out[0] = CMD.INQUIRY_RESPONSE;
     out[1] = divisor & 0xff;
     out[2] = (divisor >> 8) & 0xff;
-    out.set(state.configSetupBytes.subarray(0, 7), 3);
-    out[10] = ids.length;
-    out[11] = 1; // buffer size: one sample per packet
-    out.set(ids, 12);
+    out.set(state.configSetupBytes.subarray(0, config), 3);
+    out[3 + config] = ids.length;
+    out[4 + config] = 1; // buffer size: one sample per packet
+    out.set(ids, 5 + config);
     return out;
   }
 

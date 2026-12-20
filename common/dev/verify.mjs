@@ -1623,7 +1623,7 @@ const stream = await evaluate(`
   window.scrollTo(0, document.documentElement.scrollHeight);
   await new Promise(r => requestAnimationFrame(r));
   const panels = document.querySelectorAll('.plot-panel');
-  return { charts, cells, axisTitles,
+  return { charts, cells, axisTitles, statsEngine: window.__statsEngine?.(),
     drawerOpen: document.documentElement.dataset.logOpen,
     plotWidth: plotBox.width, pageWidth: pageBox.width,
     scrolledTo: window.scrollY,
@@ -1671,6 +1671,19 @@ check(
     stream.cells.Expected === "204.8 Hz" &&
     stream.cells.Loss === "0.0 %",
   JSON.stringify(stream.cells),
+);
+check(
+  "and its CRC and Received cells come from the engine streaming",
+  /* DEV-1803. CRC: "off" without a link CRC, "ok" with one and no failures;
+     on the host-core engine the count is the library's own, since it drops a
+     failed packet before the page sees it. Received is the library's packet
+     reception rate, which the web SDK has no figure for. */
+  stream.statsEngine === (CORE ? "host-core" : "sdk") &&
+    stream.cells.CRC === (CRC_MODE === "0" ? "off" : "ok") &&
+    (CORE
+      ? /^(99|100)\.\d %$/.test(stream.cells.Received)
+      : stream.cells.Received === "–"),
+  `${stream.statsEngine}: ${JSON.stringify(stream.cells)}`,
 );
 check(
   "apply refused while streaming, with a reason",
@@ -1801,7 +1814,8 @@ const rec = await evaluate(`
   document.getElementById('btnRecStart').click();
   await new Promise(r=>setTimeout(r,3000));
   const mid = { pill: document.getElementById('recPill').textContent,
-    rows: document.getElementById('recRows').textContent };
+    rows: document.getElementById('recRows').textContent,
+    engine: window.__recordingEngine };
   window.mockTransport.emitDisconnect(new Error('cable yanked (mock)'));
   /* Wait for the page to have SETTLED, rather than for a length of time. The
      drop unwinds several things — the stream stops, the recorder closes its
@@ -1841,6 +1855,14 @@ const rec = await evaluate(`
   }
   return { mid, after, csv, blobs: window.__blobs.length };
 `);
+check(
+  "the recording is laid out by the engine streaming",
+  /* DEV-1803: shimmer-host-core's own recording layout on its engine, the web
+     SDK's ObjectCluster columns on the web SDK's. recording-parity.mjs holds
+     the two files to each other. */
+  rec.mid.engine === ENGINE,
+  `laid out by ${rec.mid.engine}`,
+);
 check(
   "recording accepts rows while streaming",
   Number(rec.mid.rows.replace(/,/g, "")) > 100 && rec.mid.pill === "recording",

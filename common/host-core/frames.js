@@ -100,6 +100,11 @@ const NAME_MAP = new Map([
   ["Test_CHIP2_CH2_16BIT", "Exg2_CH2_16Bit"],
 ]);
 
+/** Where the two generations' web SDK names part for one library name: a
+ * Shimmer3R's internal expansion A1 is its PPG input, ID 0x12, which the web
+ * SDK names `PPG` on both generations (a Shimmer3's PPG is its A13). */
+const SHIMMER3R_NAME_MAP = new Map([["Int_Exp_A1", "PPG"]]);
+
 /** GSR is one channel on the wire and three calibrated fields in the web SDK. */
 const GSR_MAP = new Map([
   ["GSR_Skin_Conductance|cal", "GSR"],
@@ -149,6 +154,16 @@ export class CoreFrame {
     this.timestampValid = true;
     /** The library's host-side figures for this sample (see HOST_SIDE). */
     this.core = null;
+    /** The sample as the library gave it, one value per channel, and the
+     * library's channel list it follows: what the recording and the stats
+     * strip read on this engine (DEV-1803). Read them while handling the
+     * frame; the list's identity changes only with the configuration. */
+    this.values = null;
+    this.channels = null;
+    /** How this frame's fields came from the library's channels, raw ones in
+     * packet order: `{i, name, unit, kind}`, shared by every frame of one
+     * channel list. */
+    this.plan = null;
   }
 
   add(name, value, unit = null, kind = "raw") {
@@ -183,11 +198,20 @@ export class CoreFrame {
  *   its channels as the Java driver builds its message; the web SDK's frames,
  *   and so the page's recording columns, follow the packet. Without it, the
  *   library's order stands.
+ * @param {"shimmer3"|"shimmer3r"|null} [generation] where the two name a
+ *   channel differently (SHIMMER3R_NAME_MAP)
  */
 /** Channels whose calibrated value needs the pressure sensor's coefficients. */
 const RAW_ONLY_WITHOUT_COEFFICIENTS = new Set(["PRESSURE", "TEMPERATURE"]);
 
-export function createFrameBuilder(channels, Format, timeline, packetOrder) {
+export function createFrameBuilder(
+  channels,
+  Format,
+  timeline,
+  packetOrder,
+  generation,
+) {
+  const names = generation === "shimmer3r" ? SHIMMER3R_NAME_MAP : null;
   const raws = [];
   const cals = [];
   const unmapped = [];
@@ -209,6 +233,7 @@ export function createFrameBuilder(channels, Format, timeline, packetOrder) {
     let name;
     const gsr = GSR_MAP.get(`${c.name}|${kind}`);
     if (gsr !== undefined) name = gsr;
+    else if (names?.has(c.name)) name = names.get(c.name);
     else if (NAME_MAP.has(c.name)) name = NAME_MAP.get(c.name);
     else {
       name = c.name;
@@ -297,6 +322,9 @@ export function createFrameBuilder(channels, Format, timeline, packetOrder) {
         prrCurrent: prrNow >= 0 ? values[prrNow] : NaN,
         battPercent: batt >= 0 ? values[batt] : NaN,
       };
+      oc.values = values;
+      oc.channels = channels;
+      oc.plan = plan;
       return oc;
     },
   };

@@ -1,14 +1,24 @@
 /**
- * Live stream statistics strip for the webBLEDemos pages: achieved rate,
- * expected rate, packet loss, CRC state, throughput, frame count and duration.
+ * Live stream statistics strip: achieved rate, expected rate, packet loss, CRC
+ * state, throughput, frame count, duration, and the share of packets the
+ * library says arrived.
  *
- * A thin wrapper over the SDK's `StreamStatsTracker`, which already owns the
- * hard parts — loss derived from gaps in the *device* clock rather than host
- * receive time (host Bluetooth buffering bunches packets together and would
- * otherwise invent gaps), and throughput measured over a sliding window of
- * host receive time. This module's job is to turn one Shimmer3/Shimmer3R
- * frame into the one `recordPacket` call the tracker wants, and to render the
- * snapshot.
+ * The strip draws; the numbers come from a figures source, one per engine
+ * (DEV-1803), as the calibration editors take their codecs:
+ *
+ * - {@link webSdkStreamFigures}, the default and `?engine=sdk`'s: the web SDK's
+ *   `StreamStatsTracker`, fed one `recordPacket` per frame. It owns the hard
+ *   parts: loss from gaps in the *device* clock rather than host receive time
+ *   (host Bluetooth buffering bunches packets together and would otherwise
+ *   invent gaps), and throughput over a sliding window of receive time.
+ * - `hostCoreStreamFigures` (common/host-core/stream-figures.js), on the
+ *   host-core engine: shimmer-host-core's `StreamFigures` and the library's
+ *   CRC failure count.
+ *
+ * A source is `{ reset(rateHz, frameBytes), onFrame(oc, recvMillis),
+ * read(nowMs) }`, and `read` gives `{ frames, rateHz, lossPct, crcChecked,
+ * crcFails, throughputBps, durationMs, receivedPct }`, null for what it cannot
+ * know.
  *
  *   import { createStreamStats } from "./common/stream-stats.js";
  *
@@ -54,27 +64,22 @@ const CELLS = [
   { key: "throughput", label: "Throughput" },
   { key: "frames", label: "Frames" },
   { key: "duration", label: "Duration" },
+  { key: "received", label: "Received" },
 ];
 
 /**
- * Create the stats strip.
+ * The web SDK's figures: its `StreamStatsTracker`, fed one `recordPacket` per
+ * Shimmer3/Shimmer3R frame.
  *
- * @param {HTMLElement} container a `.stats` element; its cells are built here
  * @param {object} [opts]
  * @param {number} [opts.windowMillis=2000] sliding window for rate/throughput
- * @returns {{
- *   reset: (rateHz?: number|null, frameBytes?: number) => void,
- *   onFrame: (oc: {fields: {name: string, value: number}[], raw?: Uint8Array|null}, recvMillis?: number) => void,
- *   render: () => void,
- *   snapshot: () => object,
- * }}
  */
-export function createStreamStats(container, opts = {}) {
+export function webSdkStreamFigures(opts = {}) {
   const tracker = new StreamStatsTracker({
     windowMillis: opts.windowMillis ?? 2000,
   });
 
-  /** Configured rate, for the "Expected" cell and the tracker's loss maths. */
+  /** Configured rate, for the tracker's loss maths. */
   let expectedHz = null;
   /** Fallback frame size when a frame does not carry its own bytes. */
   let defaultFrameBytes = 0;
@@ -84,9 +89,131 @@ export function createStreamStats(container, opts = {}) {
   let wrapOffsetTicks = 0;
 
   let frames = 0;
-  let lastRenderMs = 0;
   /** Last frame's CRC verdict; null means the link carries no CRC. */
   let lastCrcOk = null;
+
+  /**
+   * Device time for this frame, in milliseconds on a monotonic clock.
+   *
+   * @param {number|undefined} ticks raw 24-bit TIMESTAMP value
+   * @returns {number|null} null when the frame carries no timestamp
+   */
+  function deviceMillis(ticks) {
+    if (!Number.isFinite(ticks)) return null;
+    const raw = ticks % TIMESTAMP_MODULO;
+    if (lastTicks !== null && raw < lastTicks - WRAP_THRESHOLD) {
+      wrapOffsetTicks += TIMESTAMP_MODULO;
+    }
+    lastTicks = raw;
+    return (wrapOffsetTicks + raw) / TICKS_PER_MS;
+  }
+
+  return {
+    engine: "sdk",
+    reset(rateHz, frameBytes) {
+      tracker.reset();
+      expectedHz = rateHz;
+      defaultFrameBytes = frameBytes;
+      lastTicks = null;
+      wrapOffsetTicks = 0;
+      frames = 0;
+      lastCrcOk = null;
+    },
+    /**
+     * @param {{
+     *   fields: {name: string, value: number}[],
+     *   raw?: Uint8Array|null,
+     *   crcOk?: boolean|null,
+     * }} oc `crcOk` is the frame's link-CRC verdict: true verified, false
+     *   failed, and null or absent means the link carries no CRC — which is
+     *   not the same as a pass and is rendered differently.
+     * @param {number} recv host receive time
+     */
+    onFrame(oc, recv) {
+      let ticks;
+      for (const f of oc?.fields ?? []) {
+        if (f.name === "TIMESTAMP") {
+          ticks = f.value;
+          break;
+        }
+      }
+      const tsMillis = deviceMillis(ticks);
+      const byteLength = oc?.raw?.byteLength ?? defaultFrameBytes;
+
+      tracker.recordPacket({
+        sensorId: SENSOR_ID,
+        byteLength,
+        // The sensor appends a CRC only after SET_CRC_COMMAND, so this is
+        // null on an unchecked link — null, not false, which would report
+        // every frame as a CRC failure.
+        crcOk: oc?.crcOk ?? null,
+        recvMillis: recv,
+        contributions: [
+          {
+            key: STREAM_KEY,
+            label: STREAM_LABEL,
+            samplingRateHz: expectedHz,
+            // One interleaved sample of every enabled channel per frame.
+            sampleCount: 1,
+            firstSampleMillis: tsMillis,
+            lastSampleMillis: tsMillis,
+          },
+        ],
+      });
+      frames++;
+      lastCrcOk = oc?.crcOk ?? null;
+      /* The tracker counts CRC failures through recordCrcFail, NOT from the
+         `crcOk` passed to recordPacket above - that field is carried for the
+         per-packet record and does not feed the counter (StreamStats.ts:203).
+         Without this call `totalCrcFails` stays 0 and the CRC cell reads "ok"
+         however many frames failed, which is the one thing the cell exists to
+         report. */
+      if (oc?.crcOk === false) tracker.recordCrcFail(SENSOR_ID);
+    },
+    read(nowMs) {
+      const snap = tracker.snapshot(nowMs);
+      const stream = snap.perSensor?.[SENSOR_ID]?.streams?.[0];
+      return {
+        frames,
+        rateHz: stream?.windowSampleRateHz ?? null,
+        // No expected rate means loss is unknowable, not zero — the tracker
+        // reports 0 in that case, which would be a lie on screen.
+        lossPct:
+          expectedHz !== null && snap.totalPackets > 1 ? snap.lossPct : null,
+        crcChecked: frames > 0 && lastCrcOk !== null,
+        crcFails: snap.totalCrcFails,
+        throughputBps: snap.throughputBps || null,
+        durationMs: frames ? snap.durationMillis : null,
+        // The library's packet reception rate: the web SDK has no such figure.
+        receivedPct: null,
+      };
+    },
+  };
+}
+
+/**
+ * Create the stats strip.
+ *
+ * @param {HTMLElement} container a `.stats` element; its cells are built here
+ * @param {object} [opts]
+ * @param {number} [opts.windowMillis=2000] the web SDK tracker's sliding window
+ * @param {ReturnType<typeof webSdkStreamFigures>} [opts.figures] where the
+ *   numbers come from; the web SDK's tracker when absent
+ * @returns {{
+ *   reset: (rateHz?: number|null, frameBytes?: number) => void,
+ *   onFrame: (oc: object, recvMillis?: number) => void,
+ *   render: () => void,
+ *   read: () => object,
+ *   engine: string,
+ * }}
+ */
+export function createStreamStats(container, opts = {}) {
+  const figures =
+    opts.figures ?? webSdkStreamFigures({ windowMillis: opts.windowMillis });
+
+  /** Configured rate, for the "Expected" cell. */
+  let expectedHz = null;
+  let lastRenderMs = 0;
 
   container.classList.add("stats");
   /** @type {Record<string, HTMLElement>} */
@@ -113,97 +240,27 @@ export function createStreamStats(container, opts = {}) {
    *   arrives without its raw bytes attached
    */
   function reset(rateHz = null, frameBytes = 0) {
-    tracker.reset();
     expectedHz = Number.isFinite(rateHz) && rateHz > 0 ? rateHz : null;
-    defaultFrameBytes = Number.isFinite(frameBytes) ? frameBytes : 0;
-    lastTicks = null;
-    wrapOffsetTicks = 0;
-    frames = 0;
+    figures.reset(expectedHz, Number.isFinite(frameBytes) ? frameBytes : 0);
     lastRenderMs = 0;
-    lastCrcOk = null;
     render();
-  }
-
-  /**
-   * Device time for this frame, in milliseconds on a monotonic clock.
-   *
-   * @param {number|undefined} ticks raw 24-bit TIMESTAMP value
-   * @returns {number|null} null when the frame carries no timestamp
-   */
-  function deviceMillis(ticks) {
-    if (!Number.isFinite(ticks)) return null;
-    const raw = ticks % TIMESTAMP_MODULO;
-    if (lastTicks !== null && raw < lastTicks - WRAP_THRESHOLD) {
-      wrapOffsetTicks += TIMESTAMP_MODULO;
-    }
-    lastTicks = raw;
-    return (wrapOffsetTicks + raw) / TICKS_PER_MS;
   }
 
   /**
    * Account for one decoded frame.
    *
-   * @param {{
-   *   fields: {name: string, value: number}[],
-   *   raw?: Uint8Array|null,
-   *   crcOk?: boolean|null,
-   * }} oc `crcOk` is the frame's link-CRC verdict: true verified, false
-   *   failed, and null or absent means the link carries no CRC — which is not
-   *   the same as a pass and is rendered differently.
+   * @param {object} oc the frame
    * @param {number} [recvMillis] host receive time; defaults to `performance.now()`
    */
   function onFrame(oc, recvMillis) {
     const recv = Number.isFinite(recvMillis) ? recvMillis : performance.now();
-    let ticks;
-    for (const f of oc?.fields ?? []) {
-      if (f.name === "TIMESTAMP") {
-        ticks = f.value;
-        break;
-      }
-    }
-    const tsMillis = deviceMillis(ticks);
-    const byteLength = oc?.raw?.byteLength ?? defaultFrameBytes;
-
-    tracker.recordPacket({
-      sensorId: SENSOR_ID,
-      byteLength,
-      // The sensor appends a CRC only after SET_CRC_COMMAND, so this is null
-      // on an unchecked link — null, not false, which would report every
-      // frame as a CRC failure.
-      crcOk: oc?.crcOk ?? null,
-      recvMillis: recv,
-      contributions: [
-        {
-          key: STREAM_KEY,
-          label: STREAM_LABEL,
-          samplingRateHz: expectedHz,
-          // One interleaved sample of every enabled channel per frame.
-          sampleCount: 1,
-          firstSampleMillis: tsMillis,
-          lastSampleMillis: tsMillis,
-        },
-      ],
-    });
-    frames++;
-    lastCrcOk = oc?.crcOk ?? null;
-    /* The tracker counts CRC failures through recordCrcFail, NOT from the
-       `crcOk` passed to recordPacket above - that field is carried for the
-       per-packet record and does not feed the counter (StreamStats.ts:203).
-       Without this call `totalCrcFails` stays 0 and the CRC cell reads "ok"
-       however many frames failed, which is the one thing the cell exists to
-       report. */
-    if (oc?.crcOk === false) tracker.recordCrcFail(SENSOR_ID);
-
+    figures.onFrame(oc, recv);
     if (recv - lastRenderMs >= RENDER_INTERVAL_MS) render();
   }
 
-  /**
-   * Read the tracker's current numbers.
-   *
-   * @returns {object} a `StreamStatsSnapshot`
-   */
-  function snapshot() {
-    return tracker.snapshot(performance.now());
+  /** The figures now. */
+  function read() {
+    return figures.read(performance.now());
   }
 
   /**
@@ -213,40 +270,54 @@ export function createStreamStats(container, opts = {}) {
    */
   function render() {
     lastRenderMs = performance.now();
-    const snap = snapshot();
-    const stream = snap.perSensor?.[SENSOR_ID]?.streams?.[0];
+    const f = read();
 
-    values.rate.textContent = fmtHz(stream?.windowSampleRateHz ?? null);
+    values.rate.textContent = fmtHz(f.rateHz);
     values.expected.textContent = fmtHz(expectedHz);
 
-    // No expected rate means loss is unknowable, not zero — the tracker
-    // reports 0 in that case, which would be a lie on screen.
-    const lossKnown = expectedHz !== null && snap.totalPackets > 1;
-    values.loss.textContent = lossKnown ? `${snap.lossPct.toFixed(1)} %` : "–";
-    values.loss.classList.toggle("bad", lossKnown && snap.lossPct >= 5);
+    const lossKnown = f.lossPct !== null;
+    values.loss.textContent = lossKnown ? `${f.lossPct.toFixed(1)} %` : "–";
+    values.loss.classList.toggle("bad", lossKnown && f.lossPct >= 5);
     values.loss.classList.toggle(
       "warn",
-      lossKnown && snap.lossPct >= 1 && snap.lossPct < 5,
+      lossKnown && f.lossPct >= 1 && f.lossPct < 5,
     );
 
     // Distinguishes "no CRC on this link" from "CRC on and every frame good",
     // which is the whole reason for turning it on.
-    const anyChecked = frames > 0 && lastCrcOk !== null;
-    values.crc.textContent = !anyChecked
+    values.crc.textContent = !f.crcChecked
       ? "off"
-      : snap.totalCrcFails
-        ? `${snap.totalCrcFails} bad`
+      : f.crcFails
+        ? `${f.crcFails} bad`
         : "ok";
-    values.crc.classList.toggle("bad", anyChecked && snap.totalCrcFails > 0);
+    values.crc.classList.toggle("bad", f.crcChecked && f.crcFails > 0);
 
-    values.throughput.textContent = snap.throughputBps
-      ? `${(snap.throughputBps / 1024).toFixed(1)} kB/s`
+    values.throughput.textContent = f.throughputBps
+      ? `${(f.throughputBps / 1024).toFixed(1)} kB/s`
       : "–";
-    values.frames.textContent = frames.toLocaleString();
-    values.duration.textContent = frames
-      ? fmtDuration(snap.durationMillis)
-      : "–";
+    values.frames.textContent = f.frames.toLocaleString();
+    values.duration.textContent =
+      f.frames && f.durationMs !== null ? fmtDuration(f.durationMs) : "–";
+
+    /* The library's packet reception rate for the stream: the share of the
+       packets the device sent that arrived. The web SDK engine has no such
+       figure, and says so. */
+    values.received.textContent =
+      f.receivedPct === null ? "–" : `${f.receivedPct.toFixed(1)} %`;
+    values.received.classList.toggle(
+      "warn",
+      f.receivedPct !== null && f.receivedPct < 99,
+    );
   }
 
-  return { reset, onFrame, render, snapshot };
+  return {
+    reset,
+    onFrame,
+    render,
+    read,
+    /** Whose figures these are now: "sdk" or "host-core". */
+    get engine() {
+      return figures.engine;
+    },
+  };
 }

@@ -1451,7 +1451,16 @@
         configKeysForDirtyFields,
       } from "./common/shimmer3-config-schema.js";
       import { createStreamPlot } from "./common/plot.js";
-      import { createStreamStats } from "./common/stream-stats.js";
+      import {
+        createStreamStats,
+        webSdkStreamFigures,
+      } from "./common/stream-stats.js";
+      import {
+        createCsvRecorder,
+        objectClusterTable,
+      } from "./common/csv-recorder.js";
+      import { hostCoreRecordingTable } from "./common/host-core/recording.js";
+      import { hostCoreStreamFigures } from "./common/host-core/stream-figures.js";
       import { createEventChannelPanel } from "./common/event-channel-panel.js";
       import { createAudioPanel } from "./common/audio-panel.js";
       import { createSdBrowser } from "./common/sd-browser.js";
@@ -2193,7 +2202,11 @@
       let pageWordsTable = null;
 
       /** Set once per stream, from the first frame. */
-      let csvColumns = null;
+      /* The recording's columns and lines for this stream, made on its first
+               frame by the engine's own rules (DEV-1803): shimmer-host-core's
+               layout on the host-core engine, the web SDK's ObjectCluster columns
+               on the web SDK's. */
+      let csvTable = null;
       /** True once the plot has a schema carrying real raw/cal kinds. */
       let schemaFromFrame = false;
       /** Configured rate and frame size from the last inquiry. */
@@ -2527,7 +2540,7 @@
         // The ExG block follows the link as well as the image.
         syncExgPanel();
         // Capability floors the markup gates on but only the page can know.
-        caps.record = !!csvColumns;
+        caps.record = !!csvTable;
         /* Each stop says what it stops. STOP_STREAMING (0x20) leaves an SD
                  log running and STOP_LOGGING (0x93) leaves a stream, and a log
                  left running shows in the SD logging flag, in Stop SD logging and
@@ -6931,7 +6944,38 @@
             name,
           ),
       });
-      const stats = createStreamStats($("stats"), { windowMillis: 2000 });
+      /* Where the stats strip's figures come from (DEV-1803): on the
+               host-core engine, the library's StreamFigures and its own CRC
+               count; on the web SDK's, its StreamStatsTracker. Picked at each
+               stream start, when the engine is settled. */
+      const sdkFigures = webSdkStreamFigures({ windowMillis: 2000 });
+      let coreFigures = null;
+      let figures = sdkFigures;
+      const stats = createStreamStats($("stats"), {
+        figures: {
+          get engine() {
+            return figures.engine;
+          },
+          reset(rateHz, frameBytes) {
+            figures =
+              engine === "core" && hostCore?.capture
+                ? (coreFigures ??= hostCoreStreamFigures(hostCore.capture, {
+                    link: () =>
+                      client
+                        ? {
+                            crcMode: client.crcMode ?? 0,
+                            crcFailures: client.crcFailures ?? 0,
+                          }
+                        : null,
+                  }))
+                : sdkFigures;
+            figures.reset(rateHz, frameBytes);
+          },
+          onFrame: (oc, recv) => figures.onFrame(oc, recv),
+          read: (nowMs) => figures.read(nowMs),
+        },
+      });
+      window.__statsEngine = () => stats.engine;
       /* The sensor's button and TTL records (DEV-971): live from a firmware
                that has the event channel, or from an event file opened from disk. */
       const evtPanel = createEventChannelPanel($("eventPanel"), {
@@ -6948,7 +6992,10 @@
         onReadStatus: () =>
           tryDevice("read the audio status", () => client.getAudioStatus()),
       });
-      const recorder = sdk.createCsvRecorder({
+      /* The page's own recorder (DEV-1803), the web SDK's writer ported: the
+               save picker, the periodic flush, and the file that ends rather
+               than silently losing rows. The engine supplies its lines. */
+      const recorder = createCsvRecorder({
         fileNameFn: () => recordFileName(),
         download: downloadBlob,
         log,
@@ -7742,7 +7789,7 @@
         plot.resume();
         $("btnPause").textContent = "Pause plot";
         stats.reset(streamRateHz, streamFrameBytes);
-        csvColumns = null;
+        csvTable = null;
         schemaFromFrame = false;
         lastFrameTs = null;
         lastFrameX = null;
@@ -7995,13 +8042,37 @@
           plot.setKind($("selKind").value);
           plot.setTimeAxis($("selTimeAxis").value);
         }
-        if (!csvColumns) {
-          csvColumns = sdk.objectClusterColumns(oc);
-          const calCount = csvColumns.filter((c) => c.kind === "cal").length;
-          log.log(
-            `stream schema: ${oc.fields.length} fields per frame, ` +
-              `${csvColumns.length} CSV data columns (${calCount} calibrated)`,
-          );
+        if (!csvTable) {
+          const byCore =
+            engine === "core" && !!oc.channels && !!hostCore?.capture;
+          csvTable = byCore
+            ? hostCoreRecordingTable(
+                hostCore.capture,
+                oc,
+                client?.generation === "shimmer3r" ? "Shimmer3R" : "Shimmer3",
+                { log },
+              )
+            : objectClusterTable(sdk.objectClusterColumns(oc), { log });
+          window.__recordingEngine = csvTable
+            ? byCore
+              ? "core"
+              : "sdk"
+            : null;
+          if (csvTable) {
+            const calCount = csvTable.columns.filter(
+              (c) => c.kind === "cal",
+            ).length;
+            log.log(
+              `stream schema: ${oc.fields.length} fields per frame, ` +
+                `${csvTable.columns.length} CSV data columns (${calCount} calibrated)` +
+                (byCore ? ", laid out by shimmer-host-core" : ""),
+            );
+            if (csvTable.unmapped?.length) {
+              log.log(
+                `CSV: channels shimmer-host-core's layout has no name for, written under the library's: ${csvTable.unmapped.join(", ")}`,
+              );
+            }
+          }
           regate();
         }
 
@@ -8035,7 +8106,7 @@
       }
 
       async function startRecording() {
-        if (!csvColumns) {
+        if (!csvTable) {
           showToast(
             "Waiting for the first frame — try again in a moment",
             "warn",
@@ -8044,7 +8115,7 @@
         }
         /* showSaveFilePicker is gesture-gated, so this runs straight off the
                  click with nothing awaited in front of it. */
-        const started = await recorder.start(csvColumns);
+        const started = await recorder.start(csvTable);
         if (!started) {
           log.log("recording cancelled");
           return;
@@ -8054,7 +8125,7 @@
         $("recPill").classList.add("on");
         $("recBytes").textContent = "counted when the file is closed";
         log.log(
-          `recording ${csvColumns.length} columns: ${csvColumns
+          `recording ${csvTable.columns.length} columns: ${csvTable.columns
             .map((c) => c.header)
             .join(", ")}`,
         );
@@ -8875,7 +8946,7 @@
         deviceMac = "";
         configuredName = "";
         srBoard = null;
-        csvColumns = null;
+        csvTable = null;
         schemaFromFrame = false;
         /* A transfer that outlived its link would keep writing zero-length
                  windows into the destination folder. Abort first, then drop the
