@@ -2775,6 +2775,18 @@ check(
 console.log("\n--- calibration ---");
 await goto(`${BASE}?mock=1`);
 check("connect for the calibration pass", (await evaluate(CONNECT)) === "connected via mock");
+{
+  /* DEV-1802: the calibration editors read, build and default calibrations
+     with the engine's own codecs: on host-core, the library's (C ABI 46). The
+     checks below then hold that engine's codecs to the same bytes. */
+  const want = ENGINE === "core" ? "host-core" : "sdk";
+  const codecs = await evaluate(`return window.__calibrationCodecs ?? null`);
+  check(
+    `the calibration editors use the ${ENGINE} engine's codecs`,
+    codecs === want,
+    `window.__calibrationCodecs is ${JSON.stringify(codecs)}`,
+  );
+}
 
 /* Shared helpers for this section: the panel plants `data-cal-*` roles rather
    than ids, exactly as the SD and device-naming panels do, so a page can

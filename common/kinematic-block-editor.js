@@ -11,7 +11,8 @@
  *
  * It is a separate module from `config-form.js` because that module has, by
  * design, NO dependency on the SDK bundle (see its header), and decoding these
- * bytes needs the SDK's codec for this encoding. So config-form takes an
+ * bytes needs a codec for this encoding: the web SDK's, or shimmer-host-core's
+ * on that engine (`opts.codecs`, DEV-1802). So config-form takes an
  * `editorFor` hook and this is what a page hands it:
  *
  *   import { createKinematicBlockEditorFactory } from "./common/kinematic-block-editor.js";
@@ -184,6 +185,11 @@ function rangeFieldKeyFor(fields, group) {
  *   re-identification without the form being rebuilt. It is needed for one
  *   thing only: which factory defaults a block with nothing stored falls back
  *   to. Pass nothing and such a block shows empty boxes instead.
+ * @param {object} [opts.codecs] the calibration codecs, in the web SDK's
+ *   shapes: `parseKinematicCalibBlock`, `generateKinematicCalibBlock` and
+ *   `getGroupDefaults` are used here. The web SDK's own when absent; on the
+ *   host-core engine, `hostCoreCalibrationCodecs`'s
+ *   (`common/host-core/calibration-codecs.js`, DEV-1802).
  * @returns {(field: object, api: object) => object|null}
  */
 export function createKinematicBlockEditorFactory(opts = {}) {
@@ -192,6 +198,7 @@ export function createKinematicBlockEditorFactory(opts = {}) {
     typeof opts.generation === "function"
       ? opts.generation
       : () => opts.generation ?? null;
+  const codecs = opts.codecs ?? sdk;
 
   return function editorFor(field, api) {
     /* Only the calibration blocks. Another `bytes21` field added to the schema
@@ -291,7 +298,7 @@ export function createKinematicBlockEditorFactory(opts = {}) {
       const fam = calibrationFamilyFor(getGeneration());
       if (!fam) return null;
       try {
-        return sdk.getGroupDefaults(fam, group) ?? null;
+        return codecs.getGroupDefaults(fam, group) ?? null;
       } catch {
         /* A group this family does not have. Not an error: the form has
            already decided this field applies, and the defaults are a
@@ -394,7 +401,7 @@ export function createKinematicBlockEditorFactory(opts = {}) {
         }
         paintRange();
 
-        const parsed = sdk.parseKinematicCalibBlock(bytes, {
+        const parsed = codecs.parseKinematicCalibBlock(bytes, {
           sensitivityScale,
         });
 
@@ -448,7 +455,7 @@ export function createKinematicBlockEditorFactory(opts = {}) {
         stateNote.textContent = "";
         return {
           ok: true,
-          value: sdk.generateKinematicCalibBlock(
+          value: codecs.generateKinematicCalibBlock(
             values.offset,
             values.sens,
             values.align,

@@ -294,6 +294,12 @@ const I8_MAX = 127;
  *
  * @param {HTMLElement} host an empty container; its contents are replaced
  * @param {object} opts
+ * @param {object} [opts.codecs] the calibration codecs: `parseCalibDump`,
+ *   `generateCalibDump`, `parseKinematicCalibBlock`,
+ *   `generateKinematicCalibBlock`, `getGroupDefaults` and
+ *   `getDefaultCalibration`, in the web SDK's shapes. The web SDK's own when
+ *   absent; on the host-core engine, `hostCoreCalibrationCodecs`'s
+ *   (`common/host-core/calibration-codecs.js`).
  * @param {object|(() => object|null)} opts.client the connected client, or a
  *   getter for it. Pass the GETTER form from a page whose client comes and
  *   goes with the link — the panel is mounted once and then reads whatever is
@@ -368,7 +374,12 @@ export function createCalibrationEditor(host, opts = {}) {
      the sensor is not connected when the panel is mounted. */
   const getFilePrefix = asGetter(opts.fileNamePrefix);
 
-  /* A vendored bundle from before the calibration codec shipped: say so once,
+  /* The engine's codecs: the web SDK's own, or shimmer-host-core's in the
+     same shapes (common/host-core/calibration-codecs.js, DEV-1802). */
+  const codecs = opts.codecs ?? sdk;
+  const fromHostCore = codecs.engine === "host-core";
+
+  /* A vendored build from before the calibration codec shipped: say so once,
      here, rather than throwing from the first button press. */
   const missing = [
     "parseCalibDump",
@@ -377,17 +388,18 @@ export function createCalibrationEditor(host, opts = {}) {
     "generateKinematicCalibBlock",
     "getGroupDefaults",
     "getDefaultCalibration",
-  ].filter((name) => typeof sdk[name] !== "function");
+  ].filter((name) => typeof codecs[name] !== "function");
   if (missing.length) {
+    const build = fromHostCore ? "shimmer-host-core build" : "SDK bundle";
     host.replaceChildren(
       el(
         "div",
         { class: "banner err" },
-        `This page is running an SDK bundle with no calibration support (missing ${missing.join(", ")}). Re-vendor the SDK to read or change what this sensor is calibrated to.`,
+        `This page is running a ${build} with no calibration support (missing ${missing.join(", ")}). Re-vendor it to read or change what this sensor is calibrated to.`,
       ),
     );
     log.error(
-      `calibration unavailable: the vendored SDK has no ${missing.join(", ")}`,
+      `calibration unavailable: the vendored ${build} has no ${missing.join(", ")}`,
     );
     return inertPanel();
   }
@@ -642,7 +654,7 @@ export function createCalibrationEditor(host, opts = {}) {
   /** Range options for one row: `[value, label]` pairs, always non-empty. */
   function rangesFor(row, fam) {
     const table = row.rangesKey ? sdk[row.rangesKey] : null;
-    const known = row.group ? sdk.getGroupDefaults(fam, row.group) : null;
+    const known = row.group ? codecs.getGroupDefaults(fam, row.group) : null;
     const fromDefaults = known ? Object.keys(known.byRange).map(Number) : [];
     if (Array.isArray(table) && table.length) {
       const labels = new Map(table.map(([v, l]) => [Number(v), String(l)]));
@@ -740,7 +752,7 @@ export function createCalibrationEditor(host, opts = {}) {
       const key = row.group ?? `id:${row.id}`;
       const ranges = rangesFor(row, fam);
       const groupDefaults = row.group
-        ? sdk.getGroupDefaults(fam, row.group)
+        ? codecs.getGroupDefaults(fam, row.group)
         : null;
       const sensitivityScale = groupDefaults?.sensitivityScale ?? 1;
 
@@ -931,7 +943,7 @@ export function createCalibrationEditor(host, opts = {}) {
     const usable = (block) =>
       block &&
       block.length >= BLOCK_BYTES &&
-      sdk.parseKinematicCalibBlock(block, {
+      codecs.parseKinematicCalibBlock(block, {
         sensitivityScale: entry.sensitivityScale,
       })
         ? block
@@ -965,7 +977,7 @@ export function createCalibrationEditor(host, opts = {}) {
     if (!entry.row.group) return null;
     const fam = family();
     if (!fam) return null;
-    return sdk.getDefaultCalibration(fam, entry.row.group, range);
+    return codecs.getDefaultCalibration(fam, entry.row.group, range);
   }
 
   /**
@@ -981,7 +993,7 @@ export function createCalibrationEditor(host, opts = {}) {
     if (!block || typeof sdk.isStaleKxtc9DefaultCalibration !== "function")
       return false;
     return sdk.isStaleKxtc9DefaultCalibration(
-      sdk.parseKinematicCalibBlock(block, {
+      codecs.parseKinematicCalibBlock(block, {
         sensitivityScale: entry.sensitivityScale,
       }),
     );
@@ -991,7 +1003,7 @@ export function createCalibrationEditor(host, opts = {}) {
   function defaultBlock(entry, range) {
     const d = defaultsFor(entry, range);
     if (!d) return null;
-    return sdk.generateKinematicCalibBlock(
+    return codecs.generateKinematicCalibBlock(
       d.calibration.offset,
       d.calibration.sensitivity,
       d.calibration.alignment,
@@ -1011,7 +1023,7 @@ export function createCalibrationEditor(host, opts = {}) {
   /** Strings for the boxes, from a stored 21-byte block, or null. */
   function valuesFromBlock(entry, block) {
     if (!block) return null;
-    const cal = sdk.parseKinematicCalibBlock(block, {
+    const cal = codecs.parseKinematicCalibBlock(block, {
       sensitivityScale: entry.sensitivityScale,
     });
     /* An all-0xFF or all-zero block parses to null: the SDK's way of saying
@@ -1142,7 +1154,7 @@ export function createCalibrationEditor(host, opts = {}) {
     }
     if (problems.length) return { problems };
     return {
-      bytes: sdk.generateKinematicCalibBlock(
+      bytes: codecs.generateKinematicCalibBlock(
         nums.offset,
         nums.sens,
         nums.align,
@@ -1628,7 +1640,7 @@ export function createCalibrationEditor(host, opts = {}) {
         pick = configured;
       else {
         const g = entry.row.group
-          ? sdk.getGroupDefaults(family(), entry.row.group)
+          ? codecs.getGroupDefaults(family(), entry.row.group)
           : null;
         pick =
           g && entry.ranges.some(([v]) => v === g.fallbackRange)
@@ -1846,7 +1858,7 @@ export function createCalibrationEditor(host, opts = {}) {
         });
       }
     }
-    return sdk.generateCalibDump(dumpParsed.version, out);
+    return codecs.generateCalibDump(dumpParsed.version, out);
   }
 
   /**
@@ -1972,7 +1984,7 @@ export function createCalibrationEditor(host, opts = {}) {
   }
 
   function describeBlock(entry, block) {
-    const cal = sdk.parseKinematicCalibBlock(block, {
+    const cal = codecs.parseKinematicCalibBlock(block, {
       sensitivityScale: entry?.sensitivityScale ?? 1,
     });
     if (!cal) return "an empty block";
@@ -2040,7 +2052,7 @@ export function createCalibrationEditor(host, opts = {}) {
   function load(bytes) {
     try {
       const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      const dump = sdk.parseCalibDump(u8);
+      const dump = codecs.parseCalibDump(u8);
       if (!dump.records.length) {
         toast(
           "That file parsed as a calibration dump but holds no records.",

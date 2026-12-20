@@ -188,3 +188,24 @@ jobs:
             ahead|identical) echo "shimmer-host-core $commit is on main ($status)" ;;
             *) echo "::error::shimmer-host-core $commit is not on main (compare says $status)"; exit 1 ;;
           esac
+
+  calibration-parity:
+    # The calibration editors run on the web SDK's codecs on ?engine=sdk and on
+    # shimmer-host-core's, through common/host-core/calibration-codecs.js, on
+    # the host-core engine (DEV-1802). This holds the two to the same bytes and
+    # values over defaults, records and dumps, so a change on either side that
+    # moves one away from the other fails here. Node only: no browser.
+    name: calibration codecs agree
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Compare the two engines' calibration codecs
+        run: node common/dev/calibration-parity.mjs

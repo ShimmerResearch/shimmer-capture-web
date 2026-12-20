@@ -28,6 +28,7 @@
 
 import { TransportLink } from "./transport-link.js";
 import { createFrameBuilder, createTimeline } from "./frames.js";
+import { hostCoreCalibrationCodecs } from "./calibration-codecs.js";
 
 export class HostCoreGapError extends Error {
   constructor(member, why) {
@@ -1110,8 +1111,9 @@ export class HostCoreShimmerClient {
    * handshake (_handshakeCopiesStale). Otherwise it is the library's
    * calibrationDump (ABI 26): the dump as the library last read it, at the
    * handshake or in the read-back after a dump or configuration write.
-   * `dump` is the web SDK's parse of the bytes, which the calibration editor
-   * renders.
+   * `dump` is the library's parse of the bytes (parseCalibrationDump, ABI
+   * 46), in the web SDK's shape, which the calibration editor renders
+   * (calibration-codecs.js, DEV-1802).
    */
   async readCalibDump() {
     const s = this.session;
@@ -1134,7 +1136,8 @@ export class HostCoreShimmerClient {
         "the device gave no calibration dump: none was read, or its length is unusable (an erased dump)",
       );
     }
-    return { bytes, dump: this._sdk.parseCalibDump?.(bytes) ?? null };
+    this._calibrationCodecs ??= hostCoreCalibrationCodecs(this._core);
+    return { bytes, dump: this._calibrationCodecs.parseCalibDump(bytes) };
   }
 
   /**
