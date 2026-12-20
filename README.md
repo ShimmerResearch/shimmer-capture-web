@@ -942,6 +942,14 @@ to its own end, so the page stays busy until then and says so. Disconnecting
 is the only way out early. The LED suites are meant to be watched — each line
 names the LED that should be lit at that moment.
 
+**Give up after** is how long the page waits for the report's end before it
+stops listening, as Cancel does; it can't be set below the suite's own running
+time. The firmware refuses a self-test while the sensor is sensing (and, with
+SD sync on, refuses it with nearly every other command). If the page didn't
+know, say for a log just started from the sensor's button, the page says the
+sensor refused the test rather than showing an empty report. Both engines
+treat the give-up time and a refusal the same way.
+
 Over the USB-C/dock link the test runs through the dock protocol's own test
 command. On a Shimmer3 one line comes out differently there: the ExG chip test
 reports FAIL from the dock, because on that board the dock connection and the
@@ -1062,7 +1070,9 @@ one is a useful thing to be able to see.
 While the mock is connected, `mockTransport.writes` in the console is every
 command the page has sent, and `mockTransport.emitDisconnect()` simulates a
 dropped link. `mockTransport.factoryTest` reports how many self-tests have run,
-whether one is still printing and exactly what text it printed;
+whether one is still printing and exactly what text it printed, and
+`mockTransport.factoryTest.refuse = true` makes it refuse them while its status
+still says idle;
 `mockTransport.rtc` exposes the sensor's own running clock.
 `mockTransport.status` docks and undocks it (`setDocked`) and says whether it
 logs (`logging`). `window.mockRefuseConnects = n` makes the next n connects

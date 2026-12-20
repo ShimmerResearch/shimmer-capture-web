@@ -1316,7 +1316,7 @@ export function createMockShimmer3RTransport(opts = {}) {
     /** How many times the armed restart has actually fired. */
     reboots: 0,
     /** Self-test bookkeeping, read through `transport.factoryTest`. */
-    factoryTest: { runs: 0, running: false, lastType: null },
+    factoryTest: { runs: 0, running: false, lastType: null, refuse: false },
   };
 
   const infoMem = new Uint8Array(INFOMEM_STORE_BYTES);
@@ -1658,6 +1658,14 @@ export function createMockShimmer3RTransport(opts = {}) {
     },
     /** Exactly the text put on the wire, for a byte-for-byte comparison. */
     text: () => testText,
+    /**
+     * NACK the next self-tests while the status says idle: a refusal the
+     * page's last status read did not foresee, such as a log just started
+     * from the sensor's button (DEV-1808).
+     */
+    set refuse(on) {
+      state.factoryTest.refuse = !!on;
+    },
   };
 
   transport.identity = {
@@ -2803,7 +2811,7 @@ export function createMockShimmer3RTransport(opts = {}) {
    */
   function handleFactoryTest(cmd) {
     if (cmd[0] !== CMD.SET_FACTORY_TEST) return false;
-    if (state.streaming || state.logging) {
+    if (state.streaming || state.logging || state.factoryTest.refuse) {
       reply([NACK]);
       return true;
     }

@@ -81,6 +81,89 @@ export function factoryTestSuiteProblem(id, suite) {
     : `the LED states suite came with LogAndStream v${need[0]}.${String(need[1]).padStart(2, "0")}.${String(need[2]).padStart(3, "0")}`;
 }
 
+/**
+ * A factory test that failed, as the panel tells failures apart: by
+ * `reason`, the web SDK's FactoryTestError's ("nack", "no-response",
+ * "timeout").
+ */
+export class FactoryTestRunError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.name = "FactoryTestError";
+    this.reason = reason;
+  }
+}
+
+/**
+ * The panel's "Give up after" for a factory test the library runs (DEV-1808).
+ * The library waits its own fixed time for the report; this stops that wait
+ * once `opts.timeoutMs` has passed, or when `opts.signal` aborts, through the
+ * one `signal` the library takes. The sensor goes on printing either way,
+ * and the library swallows the rest (`whenFactoryTestIdle`).
+ *
+ * @param {{timeoutMs?: number, signal?: AbortSignal}} opts
+ */
+export function factoryTestDeadline(opts) {
+  const ctl = new AbortController();
+  const caller = opts.signal ?? null;
+  const onAbort = () => ctl.abort(caller.reason);
+  if (caller?.aborted) ctl.abort(caller.reason);
+  else caller?.addEventListener("abort", onAbort, { once: true });
+  const ms = Number(opts.timeoutMs);
+  let timedOut = false;
+  const timer =
+    ms > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          ctl.abort(
+            new DOMException("the give-up time passed", "TimeoutError"),
+          );
+        }, ms)
+      : null;
+  return {
+    signal: ctl.signal,
+    get timedOut() {
+      return timedOut;
+    },
+    /** The timeout as the panel reports one. */
+    error: () =>
+      new FactoryTestRunError(
+        "timeout",
+        `No TEST END line within ${Math.round(ms / 1000)} s. The sensor may still be printing its report.`,
+      ),
+    done() {
+      if (timer !== null) clearTimeout(timer);
+      caller?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+/**
+ * The error for a factory test the library says did not run (DEV-1808), or
+ * null for one that ran, whole or cut short: refused with a NACK (the sensor
+ * is sensing, or SD sync is on) or never acknowledged.
+ *
+ * @param {object} api the library's binding (its FactoryTestOutcome)
+ * @param {{outcome: number}} r the library's FactoryTestResult
+ */
+export function factoryTestOutcomeError(api, r) {
+  const outcomes = api?.FactoryTestOutcome;
+  if (!outcomes) return null;
+  if (r.outcome === outcomes.REFUSED) {
+    return new FactoryTestRunError(
+      "nack",
+      "The sensor refused the factory self-test (a NACK): its firmware refuses one while it is sensing, or while SD sync is on.",
+    );
+  }
+  if (r.outcome === outcomes.UNANSWERED) {
+    return new FactoryTestRunError(
+      "no-response",
+      "The sensor did not acknowledge the factory self-test within 2 s.",
+    );
+  }
+  return null;
+}
+
 /** Counts a gap met by another host-core client (dock-client.js). */
 export function hostCoreGapNote(member, why) {
   gap(member, why);
@@ -1411,7 +1494,9 @@ export class HostCoreShimmerClient {
    * with the report. With ABI 27 its text reaches `opts.onChunk` as it
    * prints, and `opts.signal` stops the wait at once: the sensor goes on
    * printing, the library swallows the rest, and `whenFactoryTestIdle()`
-   * resolves once it is READY again. An older library gives the report in one
+   * resolves once it is READY again. `opts.timeoutMs` stops it the same way
+   * and rejects as a timeout; a refused or unanswered run rejects with the
+   * panel's reason (DEV-1808). An older library gives the report in one
    * piece at the end, and cannot stop waiting.
    */
   async runFactoryTest(type, opts = {}) {
@@ -1420,16 +1505,20 @@ export class HostCoreShimmerClient {
     if (problem) throw new Error(`the factory test was not run: ${problem}`);
     if (EventType.FACTORY_TEST_REPORT_TEXT !== undefined) {
       let aggregate = "";
+      const deadline = factoryTestDeadline(opts);
       try {
         const r = await this.session.factoryTest(type, {
           onText: (text) => {
             aggregate += text;
             opts.onChunk?.(text, aggregate);
           },
-          signal: opts.signal ?? undefined,
+          signal: deadline.signal,
         });
+        const notRun = factoryTestOutcomeError(this._api, r);
+        if (notRun) throw notRun;
         return r.report;
       } catch (e) {
+        if (deadline.timedOut) throw deadline.error();
         if (opts.signal?.aborted) {
           throw new DOMException(
             "the factory test was cancelled",
@@ -1437,6 +1526,8 @@ export class HostCoreShimmerClient {
           );
         }
         throw e;
+      } finally {
+        deadline.done();
       }
     }
     let seen = "";
@@ -1453,6 +1544,8 @@ export class HostCoreShimmerClient {
     this._factoryTest = run.catch(() => {});
     try {
       const r = await run;
+      const notRun = factoryTestOutcomeError(this._api, r);
+      if (notRun) throw notRun;
       return r.report;
     } finally {
       off();

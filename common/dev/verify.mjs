@@ -5690,6 +5690,81 @@ check(
 );
 
 // ===========================================================================
+console.log("\n--- a refusal the page could not see, and the give-up time ---");
+/* DEV-1808. A refusal the page's last status read did not foresee, such as a
+   log just started from the sensor's button, comes back as a NACK: the panel
+   must say so, as it does for any refusal, rather than report an empty report
+   as one that ended early. */
+const unseen = await evaluate(`
+  ${TEST}
+  document.querySelector('.tabs [data-tab=tabTest]').click();
+  window.mockTransport.factoryTest.refuse = true;
+  role('type').value = '2';
+  role('type').dispatchEvent(new Event('change'));
+  const before = opCount(0xA8);
+  role('run').click();
+  for (let i = 0; i < 100 && (window.factoryTestPanel.running() || window.factoryTestPanel.draining()); i++)
+    await new Promise(r => setTimeout(r, 100));
+  window.mockTransport.factoryTest.refuse = false;
+  const log = document.getElementById('log').textContent;
+  return {
+    sent: opCount(0xA8) - before,
+    busy: window.factoryTestPanel.running() || window.factoryTestPanel.draining(),
+    saysRefused: /refused the self-test/.test(role('status').textContent),
+    logsRefused: /self-test refused by the sensor/.test(log),
+    logsEndedEarly: /ended before its TEST END/.test(log),
+  };
+`);
+check(
+  "a self-test the sensor refuses unseen says it was refused, not that the report ended early",
+  unseen.sent === 1 &&
+    !unseen.busy &&
+    unseen.saysRefused &&
+    unseen.logsRefused &&
+    !unseen.logsEndedEarly,
+  JSON.stringify(unseen),
+);
+/* "Give up after" is the panel's, on either engine: a report that stops
+   coming ends at the time set, as a timeout. The shortest suite's floor is
+   23 s, and the mock's slowed report takes over a minute. */
+await goto(`${BASE}?mock=1&testMs=20000`);
+check("connect for the give-up pass", (await evaluate(CONNECT)) === "connected via mock");
+const gaveUp = await evaluate(`
+  ${TEST}
+  document.querySelector('.tabs [data-tab=tabTest]').click();
+  role('type').value = '2';
+  role('type').dispatchEvent(new Event('change'));
+  role('timeout').value = '1';
+  role('timeout').dispatchEvent(new Event('input'));
+  role('timeout').dispatchEvent(new Event('change'));
+  const started = Date.now();
+  role('run').click();
+  for (let i = 0; i < 400 && window.factoryTestPanel.running(); i++)
+    await new Promise(r => setTimeout(r, 100));
+  return {
+    secs: Math.round((Date.now() - started) / 100) / 10,
+    box: role('timeout').value,
+    status: role('status').textContent.slice(0, 40),
+    logsTimeout: /self-test timed out after 23 s/.test(document.getElementById('log').textContent),
+    sensorStillPrinting: window.mockTransport.factoryTest.running,
+  };
+`);
+/* The status line moves on to the drain ("Timed out — the sensor is still
+   running…") as soon as the run gives up, so the log is what says why. */
+check(
+  "the self-test gives up at the time set, as a timeout, while the sensor goes on printing",
+  gaveUp.box === "23" &&
+    gaveUp.secs >= 22 &&
+    gaveUp.secs < 30 &&
+    /^Timed out/.test(gaveUp.status) &&
+    gaveUp.logsTimeout &&
+    gaveUp.sensorStillPrinting,
+  JSON.stringify(gaveUp),
+);
+await goto(`${BASE}?mock=1&testMs=20`);
+check("connect again for the LED pass", (await evaluate(CONNECT)) === "connected via mock");
+
+// ===========================================================================
 console.log("\n--- the red LED ---");
 const led = await evaluate(`
   ${TEST}
