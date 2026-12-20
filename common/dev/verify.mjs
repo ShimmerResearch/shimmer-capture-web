@@ -10712,12 +10712,15 @@ check(
 
 /* On host-core High-Performance Mode is read-only: the library sets it by
    Low-Power Mode, as the Java driver does (DEV-1797 decision A). So the low-
-   power mode is reached by turning Low-Power Mode on, which also takes the
-   rate to the library's low-power default (0x12), and the rate's options
-   follow it to the low-power mode's 200 Hz ceiling. */
-const wrImage = await evaluate(`${WR}
+   power mode is reached by turning Low-Power Mode on, which also moves the
+   rate as the library moves it (the byte is held to the library's own answer
+   for the same edit), and the rate's options follow it to the low-power
+   mode's 200 Hz ceiling. */
+const wrImage = await evaluate(`${HC_REF}${WR}
+  const before = imageNow();
   if (${CORE}) await setField('wrAccelLpm', 1);
   else await setField('wrAccelHrm.lis2dw12', 0);
+  const libByte6 = ${CORE} ? (await hcRef(before, (c) => c.set('wr_accel_low_power', 1)))[6] : 0x80;
   const flagged = note();
   const rate8 = [...(field('wrAccelRate.lis2dw12')?.querySelector('select')?.options ?? [])]
     .find(o => o.value === '8')?.textContent ?? null;
@@ -10726,21 +10729,22 @@ const wrImage = await evaluate(`${WR}
   window.confirm = (m) => { window.__asked.push(m); return !/low-power mode/.test(m); };
   document.getElementById('btnImWrite').click();
   await wait(600);
-  return { byte6: byte6(), flagged, rate8, asked: window.__asked.length,
+  return { byte6: byte6(), libByte6, flagged, rate8, asked: window.__asked.length,
     first: window.__asked[0] ?? '', writes: setInfoMemWrites() };
 `);
 check(
   CORE
     ? "turning Low-Power Mode on at 512 Hz is flagged, the rate's options follow it, and the raw image write asks too and writes nothing when declined"
     : "turning High-Performance Mode off at 512 Hz is flagged, and the raw image write asks too and writes nothing when declined",
-  wrImage.byte6 === (CORE ? 0x12 : 0x80) &&
+  wrImage.byte6 === wrImage.libByte6 &&
+    (wrImage.byte6 & 0x03) === (CORE ? 0x02 : 0x00) &&
     (!CORE || wrImage.rate8 === "200.0Hz") &&
     /low-power mode/.test(wrImage.flagged) &&
     /about 61% of packets/i.test(wrImage.flagged) &&
     wrImage.asked === 1 &&
     /continue with the image write/.test(wrImage.first) &&
     wrImage.writes === 0,
-  `${hex(wrImage.byte6)} | rate code 8 reads ${wrImage.rate8} | ${wrImage.asked} prompt(s), ${wrImage.writes} SET_INFOMEM`,
+  `${hex(wrImage.byte6)} (library ${hex(wrImage.libByte6)}) | rate code 8 reads ${wrImage.rate8} | ${wrImage.asked} prompt(s), ${wrImage.writes} SET_INFOMEM`,
 );
 
 const wrDisable = await evaluate(`${WR}
