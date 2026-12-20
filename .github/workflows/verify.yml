@@ -231,3 +231,25 @@ jobs:
 
       - name: Compare the two engines' recordings
         run: node common/dev/recording-parity.mjs
+
+  reconnect-parity:
+    # The automatic reconnect is run by shimmer-host-core's startAutoReconnect
+    # on its engine (common/host-core/reconnect.js) and by the web SDK's on
+    # ?engine=sdk (DEV-1804). This runs both loops on one fake clock over the
+    # same scenarios (refusals, hangs, late connects, Cancel, limits, handlers
+    # that throw) and holds their tries, waits, callbacks and outcomes to each
+    # other, and their stream-resume rules over every status. Node only.
+    name: reconnect loops agree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Compare the two engines' reconnects
+        run: node common/dev/reconnect-parity.mjs

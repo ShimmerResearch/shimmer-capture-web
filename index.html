@@ -1461,6 +1461,7 @@
       } from "./common/csv-recorder.js";
       import { hostCoreRecordingTable } from "./common/host-core/recording.js";
       import { hostCoreStreamFigures } from "./common/host-core/stream-figures.js";
+      import { hostCoreReconnect } from "./common/host-core/reconnect.js";
       import { createEventChannelPanel } from "./common/event-channel-panel.js";
       import { createAudioPanel } from "./common/audio-panel.js";
       import { createSdBrowser } from "./common/sd-browser.js";
@@ -2329,8 +2330,9 @@
        */
       let linkEnding = false;
       /**
-       * The automatic reconnect's handle (`sdk.startAutoReconnect`) while it
-       * runs, else null. A drop while it is set belongs to one of its tries.
+       * The automatic reconnect's handle (the engine's `startAutoReconnect`)
+       * while it runs, else null. A drop while it is set belongs to one of its
+       * tries.
        */
       let reconnect = null;
       /** Mock link only: connects the scripted sensor; see setUpMock. */
@@ -8802,10 +8804,17 @@
           eventChannel,
           audio,
         };
+        /* The special revision counts: an SRx-y-171 Shimmer3 has the new
+                 IMU (the Java driver's isSupportedNewImuSensors, and the
+                 library's), and was read as old here until DEV-1804. */
         generation = sdk.inferShimmer3Generation(
           ctx,
           srBoard
-            ? { boardId: srBoard.boardId, boardRev: srBoard.boardRev }
+            ? {
+                boardId: srBoard.boardId,
+                boardRev: srBoard.boardRev,
+                specialRev: srBoard.specialRev ?? 0,
+              }
             : undefined,
         );
         buildForm(ctx);
@@ -9085,9 +9094,9 @@
       function autoReconnectApplies(link) {
         if (!$("chkAutoReconnect")?.checked) return false;
         if (!link || otaBusy || autoReconnectBlocked) return false;
-        if (typeof sdk.startAutoReconnect !== "function") {
+        if (!reconnectEngine()) {
           log.warn(
-            "this SDK bundle has no startAutoReconnect, so the link is not reconnected automatically",
+            "this engine has no automatic reconnect, so the link is not reconnected automatically",
           );
           return false;
         }
@@ -9095,6 +9104,29 @@
         if (link.mode === "ble") return !!link.device;
         if (link.mode === "rfcomm") return !!link.port;
         return false;
+      }
+
+      /**
+       * What runs the reconnect (DEV-1804): on the host-core engine the
+       * library's own `startAutoReconnect` and `planStreamResume`
+       * (common/host-core/reconnect.js); otherwise the web SDK's. Both take
+       * the same tries, at the same times, and resume by the same rule; null
+       * when the engine has none.
+       */
+      function reconnectEngine() {
+        if (engine === "core") {
+          return typeof hostCore?.api?.startAutoReconnect === "function" &&
+            typeof hostCore.api.planStreamResume === "function"
+            ? hostCoreReconnect(hostCore)
+            : null;
+        }
+        if (typeof sdk.startAutoReconnect !== "function") return null;
+        return {
+          engine: "sdk",
+          start: (options) => sdk.startAutoReconnect(options),
+          planStreamResume: (before, status) =>
+            sdk.planStreamResume(before, status),
+        };
       }
 
       function linkLabel(link) {
@@ -9138,7 +9170,9 @@
         showReconnect(
           `The link dropped. Reconnecting over ${linkLabel(link)}…`,
         );
-        const handle = sdk.startAutoReconnect({
+        const runner = reconnectEngine();
+        window.__reconnectEngine = runner.engine;
+        const handle = runner.start({
           attempt: async ({ attempt }) => {
             showReconnect(
               `The link dropped. Reconnecting over ${linkLabel(link)} (try ${attempt})…`,
@@ -9165,7 +9199,9 @@
           },
         });
         reconnect = handle;
-        void handle.done.then((result) => onReconnectDone(result, before));
+        void handle.done.then((result) =>
+          onReconnectDone(result, before, runner),
+        );
       }
 
       /**
@@ -9216,8 +9252,11 @@
       function abandonReconnect(link, attempt, why, late) {
         if (late) {
           /* After Cancel, the user wants no link. After a timeout, the next
-                   try adopts it (see reconnectOnce). */
-          if (why === "cancelled" && client) {
+                   try adopts it (see reconnectOnce). Cancel is the page's own
+                   flag, not `why`: shimmer-host-core reports any try that
+                   connects after the reconnect ended as cancelled, including
+                   after another try reconnected (DEV-1804). */
+          if (autoReconnectBlocked && client) {
             log.log(
               `reconnect try ${attempt} connected after Cancel; closing that link`,
             );
@@ -9248,7 +9287,7 @@
        */
       let autoReconnectBlocked = false;
 
-      async function onReconnectDone(result, before) {
+      async function onReconnectDone(result, before, runner) {
         reconnect = null;
         connect.setReconnecting(null);
         connect.setLocked(null);
@@ -9275,7 +9314,7 @@
                  auto-refresh off the link until the stream is back. */
         reconnectResuming = true;
         try {
-          await resumeAfterReconnect(before);
+          await resumeAfterReconnect(before, runner);
         } finally {
           reconnectResuming = false;
         }
@@ -9283,17 +9322,17 @@
 
       /**
        * Put back what was running when the link dropped, from what the
-       * sensor says now (`sdk.planStreamResume`): on a lost link the firmware
-       * stops the stream and leaves an SD log running.
+       * sensor says now (the engine's `planStreamResume`): on a lost link the
+       * firmware stops the stream and leaves an SD log running.
        */
-      async function resumeAfterReconnect(before) {
+      async function resumeAfterReconnect(before, runner) {
         if (before.recording) {
           log.warn(
             "the CSV recording was closed when the link dropped; its file is saved — press Start recording for a new one",
           );
         }
         const status = statusView?.status ?? null;
-        const action = sdk.planStreamResume(before, status);
+        const action = runner.planStreamResume(before, status);
         if (before.streaming && before.sdLogging && status?.sdLogging == null) {
           log.warn(
             "could not read whether the SD log is still running, so only the stream is restarted",
