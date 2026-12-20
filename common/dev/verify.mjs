@@ -159,6 +159,19 @@ console.log(`engine under test: ${ENGINE}`);
    checks below count .field boxes. */
 const EXG_BLOCK_EXTRA_FIELDS = -1;
 
+/* On host-core the tab edits through the library's Configuration (DEV-1797),
+   so where the library's rules are not the web SDK's, a check holds the page
+   to the library's. `CORE` marks those places. The library also has three
+   settings the web SDK's schema lacks (the RTC and SD error LEDs and Stop
+   Logging On Low Battery), which the tab shows on that engine as fields. */
+const CORE = ENGINE === "core";
+const HC_EXTRA_FIELDS = CORE ? 3 : 0;
+/** A hex-view cell's byte number, from its title ("byte 6 (0x6)"). */
+const byteNo = (title) => Number(String(title).split(" ")[1]);
+/** Bytes in [from, to]. */
+const inBytes = (from, to) => (title) =>
+  byteNo(title) >= from && byteNo(title) <= to;
+
 /**
  * How far down a 700px laptop viewport the tab strip may end.
  *
@@ -188,6 +201,17 @@ const CONNECT = `
   await new Promise(r => setTimeout(r, 400));
   return document.getElementById('connPill').textContent;
 `;
+
+/* CONNECT, then wait for the link itself rather than a fixed delay. After a
+   disconnect the form, and #rateHelper with it, is still on the page, so
+   CONNECT's own wait ends at once, and host-core's handshake can take longer
+   than the 400 ms after it. */
+const CONNECT_AND_WAIT = CONNECT.replace(
+  "return document.getElementById('connPill').textContent;",
+  `for (let i = 0; i < 100 && !/^connected via/.test(document.getElementById('connPill').textContent); i++)
+    await new Promise(r => setTimeout(r, 100));
+  return document.getElementById('connPill').textContent;`,
+);
 
 /**
  * Connect to the mock opened with `hw=none`, a sensor that NACKs
@@ -900,10 +924,11 @@ check(
 );
 check(
   "form + sensor grid + hex view built",
-  ident.fields === 39 + EXG_BLOCK_EXTRA_FIELDS &&
+  ident.fields === 39 + EXG_BLOCK_EXTRA_FIELDS + HC_EXTRA_FIELDS &&
     ident.sensorBoxes === 17 &&
     ident.checked === 3 &&
     ident.hexRows === 24,
+  `${ident.fields} fields, ${ident.sensorBoxes} sensor boxes (${ident.checked} on), ${ident.hexRows} hex rows`,
 );
 
 // ---- field edit lands on the byte the tooltip names
@@ -923,8 +948,13 @@ const edit = await evaluate(`
 check(
   "edit marks dirty and changes the byte the in-byte-mask tooltip names",
   edit.dirty &&
-    edit.changed.length === 1 &&
     edit.changed[0] === "byte 6 (0x6)" &&
+    /* On host-core a range change also writes the sensor's own calibration
+       for the new range into the WR accel block (bytes 97-117), as the Java
+       driver does; nothing else moves. */
+    (CORE
+      ? edit.changed.length > 1 && edit.changed.slice(1).every(inBytes(97, 117))
+      : edit.changed.length === 1) &&
     // in-byte mask: bits 2-3 is 0x0C, not the unshifted 0x03
     edit.tooltip === "byte 6, bits 2-3 (mask 0x0C)" &&
     // each half of a composite is shifted by its OWN shift
@@ -969,17 +999,23 @@ check(
      That derivation arrived with the rate-coverage work and this pin was never
      updated for it. Pressure itself moves byte 5 alone, which a fresh page
      confirms: one change, one byte. */
-  sens.pill === "4 changes" &&
+  /* On host-core, seven: the WR accel calibration block the range change
+     rewrote, and the two ExG register banks, blank in the mock, which the
+     library fills with the Java driver's defaults at the first sensor change
+     (bytes 10-29). */
+  sens.pill === (CORE ? "7 changes" : "4 changes") &&
     sens.changed.includes("byte 5 (0x5)") &&
     sens.changed.includes("byte 7 (0x7)") &&
-    sens.changed.every((b) =>
-      [
-        "byte 0 (0x0)",
-        "byte 1 (0x1)",
-        "byte 5 (0x5)",
-        "byte 6 (0x6)",
-        "byte 7 (0x7)",
-      ].includes(b),
+    sens.changed.every(
+      (b) =>
+        [
+          "byte 0 (0x0)",
+          "byte 1 (0x1)",
+          "byte 5 (0x5)",
+          "byte 6 (0x6)",
+          "byte 7 (0x7)",
+        ].includes(b) ||
+        (CORE && (inBytes(10, 29)(b) || inBytes(97, 117)(b))),
     ),
   JSON.stringify(sens),
 );
@@ -1988,7 +2024,7 @@ check(
     un.mac === "000666668091" &&
     un.imPill === "384 bytes read" &&
     un.rate === "102.4 Hz" &&
-    un.fields === 39 + EXG_BLOCK_EXTRA_FIELDS,
+    un.fields === 39 + EXG_BLOCK_EXTRA_FIELDS + HC_EXTRA_FIELDS,
   JSON.stringify(un),
 );
 
@@ -2002,7 +2038,8 @@ const round = await evaluate(`
   wr.dispatchEvent(new Event('change', {bubbles:true}));
   await new Promise(r=>setTimeout(r,80));
   const mutated = { pill: document.getElementById('dirtyPill').textContent,
-    changed: document.querySelectorAll('.hexview-byte.changed').length };
+    changed: document.querySelectorAll('.hexview-byte.changed').length,
+    bytes: [...document.querySelectorAll('.hexview-byte.changed')].map(c => c.title) };
   const dt = new DataTransfer();
   dt.items.add(new File([saved], 'roundtrip.bin', {type:'application/octet-stream'}));
   const input = document.getElementById('imFile');
@@ -2018,7 +2055,12 @@ const round = await evaluate(`
 check(
   "InfoMem hex view round-trips a Save then Load",
   round.savedBytes === 384 &&
-    round.mutated.changed === 1 &&
+    /* On host-core the range edit also rewrites the WR accel calibration
+       block (bytes 97-117) with the new range's. */
+    (CORE
+      ? round.mutated.bytes[0] === "byte 6 (0x6)" &&
+        round.mutated.bytes.slice(1).every(inBytes(97, 117))
+      : round.mutated.changed === 1) &&
     round.loaded.changed === 0 &&
     round.loaded.hidden &&
     /0 of 384 bytes differ/.test(round.loaded.banner),
@@ -2609,7 +2651,7 @@ if (!brandUnknown) {
      what the BLE cap assertions below prove — an unidentified sensor keeps the
      shorter Shimmer3 cap, which is safe on either platform. */
     brandUnknown.idHw === "GSR+ (SR48-3-0)" &&
-      brandUnknown.fields === 39 + EXG_BLOCK_EXTRA_FIELDS &&
+      brandUnknown.fields === 39 + EXG_BLOCK_EXTRA_FIELDS + HC_EXTRA_FIELDS &&
       brandUnknown.contextHw === 8 &&
       brandUnknown.maxAttr === 8 &&
       brandUnknown.derived === "AcmeWris" &&
@@ -3205,10 +3247,10 @@ check(
   `2253/92 → ${calStale.stale.pill} (${calStale.stale.state}); ` +
     `2047/83 → ${calStale.current.pill} (${calStale.current.state})`,
 );
-check(
-  "reconnect after the stale-default check",
-  (await evaluate(CONNECT)) === "connected via mock",
-);
+{
+  const pill = await evaluate(CONNECT_AND_WAIT);
+  check("reconnect after the stale-default check", pill === "connected via mock", `pill: ${pill}`);
+}
 
 // ---- the link is shared: calibration cannot race a stream or an SD transfer
 const calContend = await evaluate(`
@@ -5099,6 +5141,23 @@ const EXG = `
   });
 `;
 
+/* The library's own answer for an edit, in the page: the vendored host-core
+   loaded a second time, its Configuration made from the bytes given with the
+   connected device's identity, `fn` applied, and the bytes it leaves. What the
+   tab wrote on host-core is held to this, byte for byte (DEV-1797). */
+const HC_REF = `
+  const hcRef = async (bytes, fn) => {
+    const ls = await import('./vendor/host-core/logandstream.js');
+    const { loadWasm } = await import('./vendor/host-core/wasm.js');
+    window.__hcRefLib ??= await loadWasm(await (await fetch('./vendor/host-core/shimmer_host_core.wasm')).arrayBuffer());
+    const c = ls.Configuration.fromBytes(window.__hcRefLib, bytes,
+      window.mockClient.session.protocol.deviceIdentity);
+    try { fn(c); return c.bytes; } finally { c.close(); }
+  };
+  const imageNow = () => Uint8Array.from([...document.querySelectorAll('#hexview .hexview-byte:not(.blank)')]
+    .map(s => parseInt(s.textContent, 16)));
+`;
+
 const exgFirst = await evaluate(`${EXG}
   return view();
 `);
@@ -5318,19 +5377,39 @@ check(
   `${exgPlot.state} | ${JSON.stringify(exgPlot.traces)}`,
 );
 
-const exgOff = await evaluate(`${EXG}
+const exgOff = await evaluate(`${EXG}${HC_REF}
   const before = view();
+  const image = imageNow();
   await pick('off');
-  return { before, after: view() };
+  const ref = ${CORE} ? await hcRef(image, (c) => c.setExgMode(-1)) : null;
+  return { before, after: view(),
+    ref: ref && { exg1: hex(ref.slice(10, 20)).split(' '), exg2: hex(ref.slice(20, 30)).split(' ') } };
 `);
-check(
-  "Off clears the ExG bits only: the registers stay as they were and the gain greys out",
-  exgOff.after.modes.find((m) => m.checked)?.id === "off" &&
-    exgOff.after.gainDisabled &&
-    exgOff.after.exg1.join(" ") === exgOff.before.exg1.join(" ") &&
-    exgOff.after.exg2.join(" ") === exgOff.before.exg2.join(" "),
-  `${exgOff.after.modes.find((m) => m.checked)?.id}, gain disabled ${exgOff.after.gainDisabled}`,
-);
+if (CORE) {
+  check(
+    "Off clears the ExG bits and puts the registers in the Java driver's off state, as shimmer-host-core does, and the gain greys out",
+    /* The library's setExgMode(-1): the Java driver's ExG-off registers (gain
+       and reference electrode back to their off values), where the web SDK
+       keeps them. Held to the library's own bytes for the same image, and to
+       a change, so a page that left the banks alone cannot pass. */
+    exgOff.after.modes.find((m) => m.checked)?.id === "off" &&
+      exgOff.after.gainDisabled &&
+      exgOff.after.exg1.join(" ") === exgOff.ref.exg1.join(" ") &&
+      exgOff.after.exg2.join(" ") === exgOff.ref.exg2.join(" ") &&
+      exgOff.after.exg1.join(" ") !== exgOff.before.exg1.join(" "),
+    `${exgOff.after.modes.find((m) => m.checked)?.id}, gain disabled ${exgOff.after.gainDisabled} | ` +
+      `chip 1 ${exgOff.before.exg1.join(" ")} → ${exgOff.after.exg1.join(" ")} (library ${exgOff.ref.exg1.join(" ")})`,
+  );
+} else {
+  check(
+    "Off clears the ExG bits only: the registers stay as they were and the gain greys out",
+    exgOff.after.modes.find((m) => m.checked)?.id === "off" &&
+      exgOff.after.gainDisabled &&
+      exgOff.after.exg1.join(" ") === exgOff.before.exg1.join(" ") &&
+      exgOff.after.exg2.join(" ") === exgOff.before.exg2.join(" "),
+    `${exgOff.after.modes.find((m) => m.checked)?.id}, gain disabled ${exgOff.after.gainDisabled}`,
+  );
+}
 await evaluate(`document.getElementById('btnDiscard').click();`);
 
 // ===========================================================================
@@ -6525,9 +6604,24 @@ const refreshHook = await evaluate(`
   await new Promise(r => requestAnimationFrame(r));
   const kept = { pill: pill('calib.gyro'), off: cells('calib.gyro', 'offset'),
                  sens: cells('calib.gyro', 'sens'), faint: faint('calib.gyro') };
-  return { before, moved, kept };
+  const said = [...document.querySelectorAll('#log .log-line')].map(l => l.textContent)
+    .filter(l => /derived .*Calibration rewritten/.test(l)).length;
+  return { before, moved, kept, said };
 `);
-check(
+if (CORE) {
+  check(
+    "changing the range writes the sensor's own calibration for the new range into the block, as the Java driver does",
+    /* host-core: a range change writes the calibration the sensor's dump
+       holds for the new range (the mock's: 14 at 2000 dps), so the block holds
+       real values and nothing is greyed. */
+    refreshHook.before.pill === "configured: +/- 250dps" &&
+      refreshHook.before.sens.join(",") === "114,114,114" &&
+      refreshHook.moved.pill === "configured: +/- 2000dps" &&
+      refreshHook.moved.sens.join(",") === "14,14,14" &&
+      refreshHook.moved.faint === 0,
+    `${refreshHook.before.pill} ${refreshHook.before.sens[0]} → ${refreshHook.moved.pill} ${refreshHook.moved.sens[0]}, ${refreshHook.moved.faint} greyed`,
+  );
+} else check(
   "changing the range repaints the block's range chip and its greyed defaults",
   /* The mock's stored image configures 250 dps, not 125 — so the default
      sensitivity it shows is 114, the 11400 of the seed table over 100. This
@@ -6548,7 +6642,20 @@ check(
     refreshHook.moved.otherSens.join(",") === "1672,1672,1672",
   `${refreshHook.moved.otherPill}, ${refreshHook.moved.otherSens.join(",")}`,
 );
-check(
+if (CORE) {
+  check(
+    "a value typed into the block is replaced by the new range's calibration on a range change, and the log says the block was rewritten",
+    /* The library has no call to take a typed calibration for its range
+       (its calibration is a separate API), so a range change writes the
+       sensor's calibration for the new range over it: 125 dps's 229 and a
+       zero offset here. The log names the rewrite each time. */
+    refreshHook.kept.pill === "configured: +/- 125dps" &&
+      refreshHook.kept.off.join(",") === "0,0,0" &&
+      refreshHook.kept.sens.join(",") === "229,229,229" &&
+      refreshHook.said >= 2,
+    `offset ${refreshHook.kept.off.join(",")}, sensitivity ${refreshHook.kept.sens.join(",")}, ${refreshHook.said} rewrite(s) logged`,
+  );
+} else check(
   "a block holding real values keeps them — only its chip follows the range",
   refreshHook.kept.pill === "configured: +/- 125dps" &&
     refreshHook.kept.off.join(",") === "777,0,0" &&
@@ -7050,6 +7157,17 @@ const RULES = `
 `;
 await goto(`${BASE}?mock=1`);
 check("connect for the sensor-rule pass", (await evaluate(CONNECT)) === "connected via mock");
+/* The pair that shares an input on the mock's board, a Shimmer3R GSR+. By
+   the web SDK: internal ADC A3 and GSR. shimmer-host-core gives that board no
+   internal ADC A2 or A3 (the Java driver's list of the channels it carries),
+   so on host-core the pair is internal ADC A1 and PPG, which reads it. Each
+   step is the same either way: tick A, tick B (which turns A off and the rail
+   on), tick A (which turns B off), untick A (which turns the rail off). */
+const PAIR = CORE
+  ? { a: '[data-sensor-key="SENSOR_INT_A1"]', aName: "Internal ADC A1",
+      b: '[data-sensor-key="hc:ppg"]', bName: "PPG" }
+  : { a: `[data-sensor-bit="${B.INT_A3}"]`, aName: "Internal ADC A3",
+      b: `[data-sensor-bit="${B.GSR}"]`, bName: "GSR" };
 const toggles = await evaluate(`${RULES}
   /* Which image bytes differ from the sensor's, right now. Sampled after
      every toggle rather than once at the end: the sequence below is
@@ -7058,17 +7176,24 @@ const toggles = await evaluate(`${RULES}
      assertion without testing a thing. */
   const moved = () => [...document.querySelectorAll('.hexview-byte.changed')]
     .map(b => Number(b.title.split(' ')[1]));
-  await tick(${B.INT_A3}, true);
+  const A = () => document.querySelector(${JSON.stringify(PAIR.a)});
+  const Bx = () => document.querySelector(${JSON.stringify(PAIR.b)});
+  const set = async (el, on) => {
+    el.checked = on;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 120));
+  };
+  await set(A(), true);
   const first = { banner: banner(), expPower: expPower(), moved: moved() };
-  await tick(${B.GSR}, true);
+  await set(Bx(), true);
   const second = { banner: banner(), expPower: expPower(),
-    intA3: box(${B.INT_A3}).checked, gsr: box(${B.GSR}).checked,
+    intA3: A().checked, gsr: Bx().checked,
     moved: moved(), log: logLines() };
-  await tick(${B.INT_A3}, true);
+  await set(A(), true);
   const third = { expPower: expPower(),
-    intA3: box(${B.INT_A3}).checked, gsr: box(${B.GSR}).checked,
+    intA3: A().checked, gsr: Bx().checked,
     moved: moved(), banner: banner() };
-  await tick(${B.INT_A3}, false);
+  await set(A(), false);
   const fourth = { expPower: expPower(), moved: moved() };
   return { first, second, third, fourth };
 `);
@@ -7078,26 +7203,32 @@ check(
   `banner hidden=${toggles.first.banner.hidden}, expPower=${toggles.first.expPower}`,
 );
 check(
-  "enabling GSR unticks the ADC channel it shares an input with",
+  `enabling ${PAIR.bName} unticks the ADC channel it shares an input with`,
   /* What the firmware would do at its next write, done here so the user sees
-     it before pressing Apply rather than discovering it on read-back. */
+     it before pressing Apply rather than discovering it on read-back. On
+     host-core the banner carries the library's notes in the page's words. */
   toggles.second.gsr &&
     !toggles.second.intA3 &&
-    /Internal ADC A3/.test(toggles.second.banner.text),
+    new RegExp(PAIR.aName).test(toggles.second.banner.text),
   toggles.second.banner.text.slice(0, 120),
 );
+const RAIL_ON = CORE
+  ? /Expansion-Board Power turned on: PPG \(internal ADC\) needs it/
+  : /Expansion-board power switched on/;
 check(
-  "and derives the expansion rail GSR needs, saying so",
-  toggles.second.expPower === "1" &&
-    /Expansion-board power switched on/.test(toggles.second.banner.text),
+  `and derives the expansion rail ${PAIR.bName} needs, saying so`,
+  toggles.second.expPower === "1" && RAIL_ON.test(toggles.second.banner.text),
   `expPower=${toggles.second.expPower}`,
 );
 check(
   "the explanation reaches the log as well as the banner",
   /* Both changes, by content. A count alone passed on any two lines matching
      `sensor rule`, including two copies of one message. */
-  toggles.second.log.some((l) => /Internal ADC A3 unticked/.test(l)) &&
-    toggles.second.log.some((l) => /Expansion-board power switched on/.test(l)),
+  toggles.second.log.some((l) =>
+    CORE
+      ? /Internal ADC A1 turned off: it conflicts with PPG/.test(l)
+      : /Internal ADC A3 unticked/.test(l),
+  ) && toggles.second.log.some((l) => RAIL_ON.test(l)),
   JSON.stringify(toggles.second.log).slice(0, 200),
 );
 check(
@@ -7120,42 +7251,80 @@ const movedByStep = [
   toggles.fourth.moved,
 ];
 const movedEver = [...new Set(movedByStep.flat())].sort((a, b) => a - b);
+/* On host-core also byte 31, the derived-sensor flag PPG sets, and the ExG
+   register banks (10-29): blank in the mock, the library fills them with the
+   Java driver's defaults at the first sensor change. */
+const RULE_BYTES = (b) =>
+  [3, 4, 5, 9].includes(b) || (CORE && (b === 31 || (b >= 10 && b <= 29)));
 check(
-  "only the sensor bitmap and the expansion-power byte ever moved",
+  CORE
+    ? "only the sensor bitmap, the expansion-power byte, PPG's derived-sensor flag and the ExG banks the library filled ever moved"
+    : "only the sensor bitmap and the expansion-power byte ever moved",
   /* Bytes 3-5 are the enabled-sensor bitmap and byte 9 carries the
      expansion-power bit. A rule that reached any further would be editing
      something the user did not touch. The first three steps must each have
      moved SOMETHING, or this is asserting over an empty set. */
   movedEver.length > 0 &&
-    movedEver.every((b) => [3, 4, 5, 9].includes(b)) &&
+    movedEver.every(RULE_BYTES) &&
     movedByStep.slice(0, 3).every((m) => m.length > 0),
   `moved ${movedEver.join(",")} across steps ` +
     movedByStep.map((m) => `[${m.join(",")}]`).join(" "),
 );
 check(
-  "and the four toggles leave no residue when they undo each other",
+  CORE
+    ? "and the four toggles leave nothing behind but the ExG banks the library filled"
+    : "and the four toggles leave no residue when they undo each other",
   /* Tick A, tick B (which unticks A), tick A again (which unticks B), untick
      A: the image is back where it started, expansion power included. A
-     derived bit that latched on would show up here as a byte still dirty. */
-  toggles.fourth.moved.length === 0 && toggles.fourth.expPower === "0",
+     derived bit that latched on would show up here as a byte still dirty.
+     On host-core the ExG banks it filled stay filled, and only they. */
+  (CORE
+    ? toggles.fourth.moved.every((b) => b >= 10 && b <= 29)
+    : toggles.fourth.moved.length === 0) && toggles.fourth.expPower === "0",
   `${toggles.fourth.moved.length} bytes dirty, expPower=${toggles.fourth.expPower}`,
 );
 
+/* On host-core an ExG mode needs an SR47 (from revision 3), so the check
+   runs on one; and the library gives an SR47 no internal ADC channels at all,
+   so what is checked there is that they are refused, and that ECG still turns
+   on the rail it needs. */
+if (CORE) {
+  await goto(`${BASE}?mock=1&srBoard=47-4-0`);
+  check(
+    "connect an SR47-4 for the ExG rule",
+    (await evaluate(CONNECT)) === "connected via mock",
+  );
+}
 const exgRule = await evaluate(`${RULES}
-  await tick(${B.INT_A0}, true);
+  const refusedA0 = { disabled: box(${B.INT_A0}).disabled,
+    title: (box(${B.INT_A0}).closest('label')?.title ?? '').replace(/\\s+/g, ' ') };
+  if (!box(${B.INT_A0}).disabled) await tick(${B.INT_A0}, true);
   const ecg = document.getElementById('exgMode-ecg');
   ecg.checked = true;
   ecg.dispatchEvent(new Event('change', { bubbles: true }));
   await new Promise(r => setTimeout(r, 200));
   const chosen = document.querySelector('#exgModes input[name=exgMode]:checked')?.value ?? 'none';
-  return { chosen, intA0: box(${B.INT_A0}).checked,
+  return { chosen, intA0: box(${B.INT_A0}).checked, refusedA0,
     expPower: expPower(), banner: banner() };
 `);
-check(
-  "choosing an ExG mode clears the ADC channels ExG cannot share with",
-  exgRule.chosen === "ecg" && !exgRule.intA0 && exgRule.expPower === "1",
-  `${exgRule.chosen}: intA0=${exgRule.intA0} expPower=${exgRule.expPower}`,
-);
+if (CORE) {
+  check(
+    "an SR47 is refused the internal ADC channels, with its board named, and choosing ECG turns on the expansion rail it needs",
+    exgRule.refusedA0.disabled &&
+      /SR47-4-0/.test(exgRule.refusedA0.title) &&
+      exgRule.chosen === "ecg" &&
+      !exgRule.intA0 &&
+      exgRule.expPower === "1" &&
+      /Expansion-Board Power turned on: ECG needs it/.test(exgRule.banner.text),
+    `${exgRule.chosen}: A0 refused=${exgRule.refusedA0.disabled} expPower=${exgRule.expPower} | ${exgRule.refusedA0.title.slice(0, 120)}`,
+  );
+} else {
+  check(
+    "choosing an ExG mode clears the ADC channels ExG cannot share with",
+    exgRule.chosen === "ecg" && !exgRule.intA0 && exgRule.expPower === "1",
+    `${exgRule.chosen}: intA0=${exgRule.intA0} expPower=${exgRule.expPower}`,
+  );
+}
 
 // ---- an image that arrived already broken gets a Fix button
 await goto(`${BASE}?mock=1&sensors=0x000404`);
@@ -7229,14 +7398,33 @@ const gated = await evaluate(`${RULES}
   const mode = (id) => { const x = document.getElementById('exgMode-' + id);
     return { disabled: x.disabled, title: x.closest('label')?.title ?? '' }; };
   return { gsr: b(${B.GSR}), bridge: b(${B.BRIDGE}),
-    exgMode: mode('ecg').disabled, respiration: mode('respiration') };
+    exgMode: mode('ecg').disabled, ecg: mode('ecg'), respiration: mode('respiration') };
 `);
 check(
   "a sensor this board cannot have is greyed out, with the board named",
   gated.gsr.disabled && /SR47/.test(gated.gsr.title),
   gated.gsr.title.slice(0, 130),
 );
-check(
+if (CORE) {
+  /* shimmer-host-core offers ExG on a Shimmer3R from an SR47 at revision 3
+     (its list of the boards that carry it), where the web SDK takes any
+     SR47: so an SR47-1 is refused ExG and Respiration, with the revision it
+     needs and its own named, and an SR47-4 carries both. */
+  check(
+    "an SR47 before revision 3 is refused ExG on a Shimmer3R, with its revision named, as shimmer-host-core has it",
+    gated.exgMode === true &&
+      /SR47\) from revision 3/.test(gated.ecg.title) &&
+      /SR47-1-0/.test(gated.ecg.title) &&
+      gated.gsr.disabled === true,
+    `exgMode disabled=${gated.exgMode}: ${gated.ecg.title.slice(0, 160)}`,
+  );
+  check(
+    "and Respiration too, for the same reason",
+    gated.respiration.disabled === true &&
+      /from revision 3/.test(gated.respiration.title),
+    `disabled=${gated.respiration.disabled}: ${gated.respiration.title.slice(0, 160)}`,
+  );
+} else check(
   "and the ExG control this board CAN carry stays live",
   /* An SR47 is an ExG board, so the ExG control must NOT be gated — and the
      `disabled === false` half of that is a control's default, true of a page
@@ -7246,19 +7434,43 @@ check(
   gated.exgMode === false && gated.gsr.disabled === true,
   `exgMode disabled=${gated.exgMode}, GSR disabled=${gated.gsr.disabled}`,
 );
-check(
-  "and Respiration is offered too: the SR47 has the respiration circuit",
-  gated.respiration.disabled === false,
-  `disabled=${gated.respiration.disabled}: ${gated.respiration.title}`,
-);
+if (!CORE)
+  check(
+    "and Respiration is offered too: the SR47 has the respiration circuit",
+    gated.respiration.disabled === false,
+    `disabled=${gated.respiration.disabled}: ${gated.respiration.title}`,
+  );
 check(
   "the bridge amplifier is refused on a Shimmer3R with an SR47, and says it needs an SR49 from revision 3",
   /* As the Java driver has it (shimmer-web-sdk #274): a Shimmer3R streams the
      bridge amplifier from an SR49 at revision 3 or later
      (listOfCompatibleVersionInfoBrAmp), so the refusal names that board. */
-  gated.bridge.disabled && /SR49-3/.test(gated.bridge.title),
+  gated.bridge.disabled &&
+    (CORE
+      ? /SR49\) from revision 3/.test(gated.bridge.title)
+      : /SR49-3/.test(gated.bridge.title)),
   gated.bridge.title.slice(0, 200),
 );
+if (CORE) {
+  await goto(`${BASE}?mock=1&srBoard=47-4-0`);
+  check(
+    "connect an SR47-4 for the gating pass",
+    (await evaluate(CONNECT)) === "connected via mock",
+  );
+  const sr474 = await evaluate(`${RULES}
+    const mode = (id) => document.getElementById('exgMode-' + id).disabled;
+    return { ecg: mode('ecg'), respiration: mode('respiration'),
+      threeUnipolar: mode('three-unipolar'), gsr: box(${B.GSR}).disabled };
+  `);
+  check(
+    "and an SR47-4 carries ExG and Respiration, while its GSR stays refused",
+    sr474.ecg === false &&
+      sr474.respiration === false &&
+      sr474.threeUnipolar === false &&
+      sr474.gsr === true,
+    JSON.stringify(sr474),
+  );
+}
 
 await goto(`${BASE}?mock=1&srBoard=37-1-0`);
 check(
@@ -8200,7 +8412,9 @@ check(
     evtNone.startup.join("|") ===
       "Start Logging On Button Press|Single-Touch Start" &&
     evtNone.duration.join("|") ===
-      "Estimated Experiment Length (seconds)|Maximum Experiment Length, auto-stop (minutes)" &&
+      "Estimated Experiment Length (seconds)|Maximum Experiment Length, auto-stop (minutes)" +
+        /* host-core's own setting, which both firmwares honour (DEV-1797). */
+        (CORE ? "|Stop Logging On Low Battery" : "") &&
     !evtNone.tcxo &&
     !evtNone.tile &&
     !evtNone.select,
@@ -8242,7 +8456,7 @@ const evtUp = await evaluate(
 check(
   "the form gains byte 232's three fields, and only then",
   // Schema fields only ([data-field-key]), so the ExG block's are not counted.
-  evtUp.has && evtUp.fields === 41,
+  evtUp.has && evtUp.fields === 41 + HC_EXTRA_FIELDS,
   `${evtUp.fields} fields`,
 );
 check(
@@ -8355,8 +8569,11 @@ const evtApply = await evaluate(`
     await new Promise(r => setTimeout(r, 100));
   await new Promise(r => setTimeout(r, 300));
   const im = await window.mockClient.readInfoMemBytes();
+  /* On host-core the library's applyFirmwareRules makes the firmware's
+     checks, and the page says how many bytes it set. */
+  const ruled = ${CORE} ? /firmware rules: \\d+ bytes? set as the sensor will, by shimmer-host-core/ : /TCXO: cleared/;
   return { b232: im[232], b217: im[217], b218: im[218], summary: document.getElementById('eventChannelSummary').textContent,
-    tcxoLogged: [...document.querySelectorAll('#log .log-line')].some(l => /TCXO: cleared/.test(l.textContent)) };
+    tcxoLogged: [...document.querySelectorAll('#log .log-line')].some(l => ruled.test(l.textContent)) };
 `);
 check(
   "Apply writes 0x24, holds Start Logging On Button Press on and clears single touch and the TCXO, as the firmware would",
@@ -8662,7 +8879,7 @@ check(
   "a v1.01.025 build without audio is asked once, its silence read as no, and the form is unchanged",
   audSilent.probes === 1 &&
     audSilent.hidden &&
-    audSilent.fields === 39 + EXG_BLOCK_EXTRA_FIELDS &&
+    audSilent.fields === 39 + EXG_BLOCK_EXTRA_FIELDS + HC_EXTRA_FIELDS &&
     !/audio/i.test(audSilent.flags) &&
     /audio: not in this firmware/.test(audSilent.said),
   JSON.stringify(audSilent),
@@ -8698,7 +8915,7 @@ check(
   "the form gains byte 233's Audio Recording and Sound Level fields, and the audio card shows",
   audUp.probes === 1 &&
     audUp.field &&
-    audUp.fields === 41 + EXG_BLOCK_EXTRA_FIELDS &&
+    audUp.fields === 41 + EXG_BLOCK_EXTRA_FIELDS + HC_EXTRA_FIELDS &&
     !audUp.hidden &&
     /records audio while it logs to SD/.test(audUp.support),
   `${audUp.fields} fields | ${audUp.support}`,
@@ -10370,11 +10587,15 @@ check(
   (await evaluate(CONNECT)) === "connected via mock",
 );
 
+/* The library's wording of the same warning, on host-core. */
+const WR_LP = CORE
+  ? "wide-range accel is in a low-power mode"
+  : "wide-range accelerometer is in low-power mode";
 const wrFound = await evaluate(`${WR}
   return { byte6: byte6(), note: note(),
     hpm: field('wrAccelHrm.lis2dw12')?.textContent ?? null,
     hrm: !!field('wrAccelHrm'),
-    warned: lines().filter(l => /wide-range accelerometer is in low-power mode/.test(l)).length };
+    warned: lines().filter(l => l.includes(${JSON.stringify(WR_LP)})).length };
 `);
 check(
   "bit 0 is labelled for the chip, High-Performance Mode, not the Shimmer3's High-Resolution",
@@ -10386,10 +10607,10 @@ check(
 check(
   "a read of 0x62 at 256 Hz is flagged on the form and in the log, with the share of packets it costs",
   wrFound.byte6 === 0x62 &&
-    /wide-range accelerometer is in low-power mode/.test(wrFound.note) &&
-    /256\.0 Hz/.test(wrFound.note) &&
-    /About 22% of packets/.test(wrFound.note) &&
-    /High-Performance Mode/.test(wrFound.note) &&
+    wrFound.note.includes(WR_LP) &&
+    (CORE ? /256 Hz/ : /256\.0 Hz/).test(wrFound.note) &&
+    /about 22% of packets/i.test(wrFound.note) &&
+    /high-performance mode/i.test(wrFound.note) &&
     wrFound.warned === 1,
   `${hex(wrFound.byte6)} | ${wrFound.note.slice(0, 120)}`,
 );
@@ -10481,33 +10702,45 @@ check(
   "a sampling-rate change re-derives its rate and keeps high performance (512 Hz → 800 Hz, 0x81)",
   wrRate.after === 0x81 &&
     wrRate.said.some((l) =>
-      /WR Accel Rate 400\.0Hz → 800\.0Hz \(wide-range accel enabled at 512\.0 Hz\)/.test(
-        l,
-      ),
+      (CORE
+        ? /WR Accel Rate 400\.0Hz → 800\.0Hz.*\(sampling rate 512\.0 Hz\)/
+        : /WR Accel Rate 400\.0Hz → 800\.0Hz \(wide-range accel enabled at 512\.0 Hz\)/
+      ).test(l),
     ),
   `${hex(wrRate.after)} | ${wrRate.said.at(-1)}`,
 );
 
+/* On host-core High-Performance Mode is read-only: the library sets it by
+   Low-Power Mode, as the Java driver does (DEV-1797 decision A). So the low-
+   power mode is reached by turning Low-Power Mode on, which also takes the
+   rate to the library's low-power default (0x12), and the rate's options
+   follow it to the low-power mode's 200 Hz ceiling. */
 const wrImage = await evaluate(`${WR}
-  await setField('wrAccelHrm.lis2dw12', 0);
+  if (${CORE}) await setField('wrAccelLpm', 1);
+  else await setField('wrAccelHrm.lis2dw12', 0);
   const flagged = note();
+  const rate8 = [...(field('wrAccelRate.lis2dw12')?.querySelector('select')?.options ?? [])]
+    .find(o => o.value === '8')?.textContent ?? null;
   window.mockTransport.writes.length = 0;
   window.__asked = [];
   window.confirm = (m) => { window.__asked.push(m); return !/low-power mode/.test(m); };
   document.getElementById('btnImWrite').click();
   await wait(600);
-  return { byte6: byte6(), flagged, asked: window.__asked.length,
+  return { byte6: byte6(), flagged, rate8, asked: window.__asked.length,
     first: window.__asked[0] ?? '', writes: setInfoMemWrites() };
 `);
 check(
-  "turning High-Performance Mode off at 512 Hz is flagged, and the raw image write asks too and writes nothing when declined",
-  wrImage.byte6 === 0x80 &&
+  CORE
+    ? "turning Low-Power Mode on at 512 Hz is flagged, the rate's options follow it, and the raw image write asks too and writes nothing when declined"
+    : "turning High-Performance Mode off at 512 Hz is flagged, and the raw image write asks too and writes nothing when declined",
+  wrImage.byte6 === (CORE ? 0x12 : 0x80) &&
+    (!CORE || wrImage.rate8 === "200.0Hz") &&
     /low-power mode/.test(wrImage.flagged) &&
-    /About 61% of packets/.test(wrImage.flagged) &&
+    /about 61% of packets/i.test(wrImage.flagged) &&
     wrImage.asked === 1 &&
     /continue with the image write/.test(wrImage.first) &&
     wrImage.writes === 0,
-  `${hex(wrImage.byte6)} | ${wrImage.asked} prompt(s), ${wrImage.writes} SET_INFOMEM`,
+  `${hex(wrImage.byte6)} | rate code 8 reads ${wrImage.rate8} | ${wrImage.asked} prompt(s), ${wrImage.writes} SET_INFOMEM`,
 );
 
 const wrDisable = await evaluate(`${WR}
@@ -10523,6 +10756,127 @@ check(
     wrDisable.said === 1,
   `${hex(wrDisable.after)} | ${wrDisable.note.slice(0, 80)}`,
 );
+
+// ===========================================================================
+// The Configure tab on each engine (DEV-1797): on host-core it edits through
+// the library's Configuration; on the web SDK it derives a Shimmer3's MPU9x50
+// rate and offers the pressure part's own resolutions.
+// ===========================================================================
+console.log("\n--- the Configure tab, by engine ---");
+
+/* The pressure resolution is the fitted part's: a BMP390's six settings or a
+   BMP581's eight, each in that part's words. On the web SDK by the part the
+   sensor names in its pressure calibration reply; on host-core by the
+   library's options, which follow the part its session read. */
+const pressureOptions = {};
+for (const part of ["390", "581"]) {
+  await goto(`${BASE}?mock=1&pressure=${part}`);
+  await evaluate(CONNECT_AND_WAIT);
+  pressureOptions[part] = await evaluate(`
+    await new Promise(r => setTimeout(r, 600));
+    const f = document.querySelector('.field[data-field-key^="pressureOversampling"] select');
+    return [...(f?.options ?? [])].map(o => o.textContent);
+  `);
+}
+check(
+  "a BMP390 offers its six pressure resolutions and a BMP581 its eight, each in its own words",
+  pressureOptions["390"].length === 6 &&
+    pressureOptions["390"][0] === "Ultra Low" &&
+    pressureOptions["581"].length === 8 &&
+    pressureOptions["581"][0] === "Lowest Power" &&
+    pressureOptions["581"][7] === "Highest Res",
+  `390: ${pressureOptions["390"].join(", ")} | 581: ${pressureOptions["581"].join(", ")}`,
+);
+
+if (CORE) {
+  await goto(`${BASE}?mock=1`);
+  check(
+    "connect for the library's own settings",
+    (await evaluate(CONNECT_AND_WAIT)) === "connected via mock",
+  );
+  const hcOwn = await evaluate(`${HC_REF}
+    const where = (k) => {
+      const f = document.querySelector('.field[data-field-key="' + k + '"]');
+      return f ? (f.closest('[data-subgroup-id]')?.dataset.subgroupId
+        ?? f.closest('[data-group-body]')?.dataset.groupBody ?? '?') : null;
+    };
+    const keys = ['hc.rtcErrorLeds', 'hc.sdErrorLeds', 'hc.lowPowerAutostop'];
+    const placed = Object.fromEntries(keys.map(k => [k, where(k)]));
+    const before = imageNow();
+    const ctl = document.querySelector('.field[data-field-key="hc.lowPowerAutostop"] select, .field[data-field-key="hc.lowPowerAutostop"] input');
+    const was = ctl.type === 'checkbox' ? (ctl.checked ? 1 : 0) : Number(ctl.value);
+    if (ctl.type === 'checkbox') ctl.checked = !was; else ctl.value = String(was ? 0 : 1);
+    ctl.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    const after = imageNow();
+    const ref = await hcRef(before, (c) => c.set('low_power_autostop', was ? 0 : 1));
+    const diff = (a, b) => [...a].map((v, i) => v === b[i] ? null : i).filter(i => i !== null);
+    const ppg = document.querySelector('[data-sensor-key="hc:ppg"]');
+    const hpm = document.querySelector('.field[data-field-key="wrAccelHrm.lis2dw12"] select, .field[data-field-key="wrAccelHrm.lis2dw12"] input');
+    return { placed, moved: diff(before, after), refMoved: diff(before, ref.slice(0, after.length)),
+      same: diff(after, ref.slice(0, after.length)).length === 0,
+      ppg: ppg ? { card: ppg.closest('.sensor-group, [data-group]')?.querySelector('h3, h4')?.textContent ?? '',
+        label: ppg.closest('label')?.textContent.trim() } : null,
+      hpm: hpm ? { disabled: hpm.disabled,
+        title: [...(hpm.closest('.field')?.querySelectorAll('.field-hint') ?? [])].map(h => h.textContent.trim()).pop() ?? '' } : null };
+  `);
+  check(
+    "the library's three settings the web SDK has no field for are in SD Logging, and edit the bytes the library edits",
+    hcOwn.placed["hc.rtcErrorLeds"] !== null &&
+      hcOwn.placed["hc.sdErrorLeds"] !== null &&
+      hcOwn.placed["hc.lowPowerAutostop"] === "sdLogging.duration" &&
+      hcOwn.moved.length > 0 &&
+      hcOwn.same,
+    `${JSON.stringify(hcOwn.placed)} | moved ${hcOwn.moved.join(",")}, library ${hcOwn.refMoved.join(",")}`,
+  );
+  check(
+    "PPG, which only the library offers, has a box of its own in the sensor grid",
+    hcOwn.ppg !== null && /PPG/.test(hcOwn.ppg.label),
+    JSON.stringify(hcOwn.ppg),
+  );
+  check(
+    "High-Performance Mode is read-only, set by Low-Power Mode as the Java driver sets it, and says so",
+    hcOwn.hpm?.disabled === true && /Low-Power Mode/.test(hcOwn.hpm.title),
+    JSON.stringify(hcOwn.hpm),
+  );
+} else {
+  /* A Shimmer3 with the MPU9x50 (an SR48-2): its gyro/accel rate byte is
+     derived from the sampling rate and the gyro, as the Java driver's
+     setDefaultMpu9x50AccelGyroRate does, rather than left behind. Connected
+     with the link CRC off: the CRC is not what this tests. */
+  await goto(`${BASE}?mock=1&hw=3&srBoard=48-2-0`);
+  check(
+    "connect a Shimmer3 with the MPU9x50",
+    (await evaluate(
+      CONNECT.replace(`sel.value = '${CRC_MODE}';`, "sel.value = '0';"),
+    )) === "connected via mock",
+  );
+  const mpu = await evaluate(`
+    for (let i = 0; i < 100 && !document.getElementById('rateHelper'); i++)
+      await new Promise(r => setTimeout(r, 100));
+    const lines = () => [...document.querySelectorAll('#log .log-line')].map(l => l.textContent);
+    const n = lines().length;
+    const h = document.getElementById('rateHelper');
+    h.value = '512'; h.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    const g = document.querySelector('[data-sensor-key="SENSOR_GYRO"]');
+    const gyroWas = g.checked;
+    g.checked = !g.checked; g.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    return { gyroWas, field: !!document.querySelector('.field[data-field-key="imuRate.mpu9x50"]'),
+      said: lines().slice(n).filter(l => /derived MPU9x50/.test(l)).map(l => l.slice(l.indexOf('derived'))) };
+  `);
+  check(
+    "a Shimmer3's MPU9x50 rate follows the sampling rate, and the gyro turning off parks it in low power",
+    mpu.field &&
+      mpu.gyroWas === true &&
+      mpu.said.some((l) =>
+        /MPU9x50 Gyro\/Accel Rate 5 → 14 \(gyro on, MPU accel off at 512\.0 Hz\)/.test(l),
+      ) &&
+      mpu.said.some((l) => /14 → 255 \(gyro off, MPU accel off at 512\.0 Hz\)/.test(l)),
+    mpu.said.join(" / "),
+  );
+}
 
 // ===========================================================================
 console.log("\n--- console ---");
