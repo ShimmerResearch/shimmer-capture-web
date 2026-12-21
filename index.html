@@ -1500,6 +1500,7 @@
         hostCoreGaps,
       } from "./common/host-core/client.js";
       import { HostCoreDockClient } from "./common/host-core/dock-client.js";
+      import { hostCoreCalibrationCodecs } from "./common/host-core/calibration-codecs.js";
       import {
         EXG_KNOB_SETTING,
         EXG_MODE_SENSOR,
@@ -1792,6 +1793,19 @@
       } else {
         log.log(`engine: ${sdkName}, ${chosen}${notDefault("sdk")}`);
       }
+      /* The calibration codecs both calibration editors use (DEV-1802): the
+         library's on host-core, in the web SDK's shapes, else the web SDK's. */
+      const calibrationCodecs = (() => {
+        if (engine !== "core" || !hostCore) return sdk;
+        try {
+          return hostCoreCalibrationCodecs(hostCore);
+        } catch (err) {
+          log.error(
+            `calibration: ${err?.message ?? err}, so the calibration editors use ${sdkName}'s codecs`,
+          );
+          return sdk;
+        }
+      })();
       const meter = createEngineMeter(
         engine === "core" ? "host-core" : "web SDK",
       );
@@ -1883,6 +1897,9 @@
         });
       }
       window.__engine = engine;
+      /* Whose calibration codecs the editors run on (DEV-1802). */
+      window.__calibrationCodecs =
+        calibrationCodecs === sdk ? "sdk" : calibrationCodecs.engine;
       window.__hostCoreVersion = hostCoreInfo;
       window.__hostCoreGaps = hostCoreGaps;
       /* For a harness driving the page over CDP (common/dev/engine-hil.mjs):
@@ -5575,6 +5592,7 @@
           editorFor: createKinematicBlockEditorFactory({
             fields,
             generation: () => generation,
+            codecs: calibrationCodecs,
           }),
           imageSize: IMAGE_BYTES,
           /* Stored as Unix seconds, which is the right thing to write and the
@@ -7114,6 +7132,7 @@
                than showing nothing. It does not write them — that image belongs to
                the form above, unsaved edits and all. */
       const cal = createCalibrationEditor($("calPanel"), {
+        codecs: calibrationCodecs,
         client: () => client,
         /* Only when the sensor really said what it is. `generation` is
                  derived from the InfoMem context's hardware version, which is
