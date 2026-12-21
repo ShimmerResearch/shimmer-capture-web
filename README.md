@@ -362,8 +362,9 @@ driver's (Consensys):
   sensor sends no calibration, so the new range gets the library's default.
 - **High-Performance Mode** of the wide-range accel is read-only: Low-Power
   Mode sets it, as in the Java driver.
-- **Three settings only the library has** are in SD Logging: RTC Error LEDs,
-  SD Error LEDs and Stop Logging On Low Battery.
+- **RTC Error LEDs, SD Error LEDs and Stop Logging On Low Battery**, in SD
+  Logging, go through the library like every other setting. The web SDK engine
+  has them too, since web SDK 0.5.47.
 - **The pressure resolutions** are the fitted part's own, on both engines: a
   BMP390's six or a BMP581's eight.
 
@@ -372,6 +373,16 @@ multi-sensor sync settings stay on the web SDK's codec, because the library
 edits them only through its own controls. On the web SDK engine the tab keeps
 its own rules, and a Shimmer3 with the MPU9x50 gets its gyro/accel rate
 derived from the sampling rate as the Java driver derives it.
+
+**A range change moves the calibration block on the web SDK engine too**
+(DEV-1818), by the web SDK's `applyCalibrationRules`. The firmware stores the
+block a configuration write carries under the range it selects, so a block
+left as it was would file the old range's calibration under the new range, in
+the sensor's own calibration. The new range gets the sensor's calibration for
+it from the dump the Calibration tab read from the sensor (never a file's),
+else the default, and a calibration typed for the old range is replaced, as
+on host-core. A range set back to the one the sensor is on gets the sensor's
+own block back, docked or on USB-C too, where there is no dump to read.
 
 ### Which sensors can be enabled together
 

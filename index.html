@@ -2198,6 +2198,9 @@
       /** The image as the last edit left it, on host-core: what the next
        * edit's derived changes are read against. */
       let hcSettled = null;
+      /** The image as the last edit left it, on the web SDK engine: what
+       * `conformCalibration` reads the next edit's range changes against. */
+      let sdkSettled = null;
       /** The library's names and the page's labels for them (`pageWords`),
        * built on first use after the form and the grid are (re)built. */
       let pageWordsTable = null;
@@ -5726,6 +5729,8 @@
 
       /** Called after anything changes the working image. */
       function afterImageEdit() {
+        // First: the blocks it sets are in the image every view below shows.
+        conformCalibration();
         syncHostCoreOptions();
         syncEventChannel();
         syncAudio();
@@ -5738,6 +5743,7 @@
         renderHex();
         regate();
         hcSettled = hcEditor && form ? form.getImage().slice() : null;
+        sdkSettled = !hcEditor && form ? form.getImage().slice() : null;
       }
 
       /**
@@ -6452,6 +6458,7 @@
         }
         // A new reading: the library's edits start again from the device's.
         hcEditor?.reset();
+        sdkSettled = null;
         form.setImage(bytes);
         form.captureBaseline();
         applyIdentityPlaceholders();
@@ -6685,6 +6692,83 @@
       }
 
       /**
+       * On the web SDK engine, give each calibration block the calibration
+       * for the range the image selects, as the host-core engine's library
+       * does on every edit (DEV-1818). The firmware stores the block a
+       * configuration write carries under the sensor's range at the time
+       * (`ShimCalib_configBytesToCalibDump`), so a block left as it was would
+       * file the old range's calibration under the new range, in the unit's
+       * own calibration store.
+       *
+       * The web SDK's `applyCalibrationRules` (DEV-1799) does the work, after
+       * each edit, against the image as the edit before it left it. A block
+       * for a new range is the unit's record for that range, from the dump
+       * the Calibration tab read from the sensor (`cal.unitDump`; never a
+       * file's), else the Java driver's default for it. A calibration typed
+       * for one range is replaced when the range changes, because it is that
+       * range's: the host-core engine does the same.
+       *
+       * One step beyond the rule: a range set back to the one the sensor is
+       * on gets the sensor's own block back. With a dump that is the same
+       * record. Without one (the dock's link has no dump commands) the rule
+       * could only offer the default, and Apply would then write the default
+       * over the unit's own calibration for its range.
+       *
+       * Nothing while the hardware is unidentified: the defaults are chosen
+       * by part.
+       */
+      function conformCalibration() {
+        if (hcEditor || !form || !layout || !deviceImage || !generation) return;
+        if (identifiedHardwareVersion == null) return;
+        if (typeof sdk.applyCalibrationRules !== "function") return;
+        const image = form.getImage();
+        const dump = cal.unitDump?.() ?? null;
+        // Which blocks this edit moved a range under (or turned the alt accel on).
+        const hit = sdk.applyCalibrationRules(
+          image.slice(),
+          layout,
+          generation,
+          {
+            previous: sdkSettled ?? deviceImage,
+            dump,
+          },
+        );
+        if (!hit.length) return;
+        // What each should hold, measured from the sensor's own image.
+        const SIZE = 21;
+        const blocks = fields
+          .filter(
+            (f) =>
+              f.kind === "bytes21" && typeof layout[f.layoutKey] === "number",
+          )
+          .map((f) => ({ label: f.label, at: layout[f.layoutKey] }));
+        const target = image.slice();
+        for (const { at } of blocks) {
+          target.set(deviceImage.subarray(at, at + SIZE), at);
+        }
+        sdk.applyCalibrationRules(target, layout, generation, {
+          previous: deviceImage,
+          dump,
+        });
+        const set = [];
+        for (const { label, at } of blocks) {
+          if (!hit.some((i) => i >= at && i < at + SIZE)) continue;
+          const want = target.subarray(at, at + SIZE);
+          if (want.every((v, i) => v === image[at + i])) continue;
+          image.set(want, at);
+          set.push(label);
+        }
+        if (!set.length) return;
+        form.refresh();
+        log.log(
+          `calibration: ${set.join(", ")} set for the configured range, as the sensor will store it, ` +
+            (dump
+              ? "from the sensor's calibration dump (the default for a range it holds none for)"
+              : "the sensor's own block for the range it is on, else the default: no calibration dump has been read"),
+        );
+      }
+
+      /**
        * Apply the plan `buildApplyPlan` produced, in its order.
        *
        * The order is the firmware's, not a preference: the stored image first,
@@ -6700,6 +6784,9 @@
           conformAudio();
           conformTcxo();
         }
+        // Every edit has run it; once more, for anything that edited the image
+        // some other way.
+        conformCalibration();
         let plan = currentPlan();
         if (plan.blocked) {
           showToast(plan.blocked, "warn");

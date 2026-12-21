@@ -2102,6 +2102,11 @@ export function createCalibrationEditor(host, opts = {}) {
     load,
     restoreDefaults,
     dump: () => dumpParsed,
+    /* The dump as the sensor gave it, or null: not one loaded from a file,
+       which may be another unit's. The configuration form takes a new range's
+       calibration from this (DEV-1818), and a file's records would put
+       another unit's calibration into this one's. */
+    unitDump: () => (fromFile ? null : dumpParsed),
     bytes: () => (dumpBytes ? Uint8Array.from(dumpBytes) : null),
     store,
     family,
@@ -2165,6 +2170,7 @@ function inertPanel() {
     load: () => false,
     restoreDefaults: () => false,
     dump: () => null,
+    unitDump: () => null,
     bytes: () => null,
     store: () => "none",
     family: () => null,
