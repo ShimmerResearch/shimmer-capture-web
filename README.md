@@ -624,13 +624,15 @@ Each engine supplies the strip's figures with the same rules:
 - **On the web SDK** they come from its `StreamStatsTracker`.
 - **On host-core** they come from the library's `StreamFigures`, with two
   additions:
+
   - **Received** is the library's share of the device's packets that arrived.
     The web SDK has no such figure, and the cell reads `–` there.
   - **CRC** counts the packets the library dropped for failing the link CRC.
     It drops them before the page sees them.
 
-  The rate and throughput keep the tracker's rules: a two-second window, and
-  the rate taken over the samples' span on the sensor's clock.
+  The rate and throughput are the library's window figures (`deviceRateHz`,
+  `throughputBps`), with the tracker's rules: a two-second window, and the
+  rate taken over the samples' span on the sensor's clock.
 
 ### SD logging, with or without a stream
 
@@ -746,14 +748,12 @@ axis has an anchor.
 **On the host-core engine the library writes the file's lines.** It uses its
 `recordingLayout`, `recordingHeader` and `recordingRow`, over each sample's
 values (`common/host-core/recording.js`). The file matches the web SDK engine's
-in header, units and values, and two rules are the page's until the library
-takes them:
+in header, units and values:
 
 - **Columns in packet order.** The `_RAW` columns, and the calibrated ADC and
-  ExG columns, are in the order the sensor sends them. The library's layout
-  sorts them by channel ID.
-- **`GSR_RAW`.** The column holds the GSR counts. The library's layout leaves it
-  out.
+  ExG columns, are in the order the sensor sends them. The page gives the
+  library the inquiry's channel IDs, which set that order.
+- **`GSR_RAW`.** The column holds the GSR counts.
 
 `common/dev/recording-parity.mjs` holds the two engines' files to each other.
 It runs eleven stream shapes, each with the link CRC off and on, and CI runs it

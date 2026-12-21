@@ -164,6 +164,9 @@ export class CoreFrame {
      * packet order: `{i, name, unit, kind}`, shared by every frame of one
      * channel list. */
     this.plan = null;
+    /** The inquiry's channel IDs, in packet order (`inquiryChannelIds`), for
+     * the library's recording layout; null when the library gave none. */
+    this.packetIds = null;
   }
 
   add(name, value, unit = null, kind = "raw") {
@@ -200,6 +203,8 @@ export class CoreFrame {
  *   library's order stands.
  * @param {"shimmer3"|"shimmer3r"|null} [generation] where the two name a
  *   channel differently (SHIMMER3R_NAME_MAP)
+ * @param {readonly number[]|null} [packetIds] the inquiry's channel IDs in
+ *   packet order, carried on each frame for the recording's layout
  */
 /** Channels whose calibrated value needs the pressure sensor's coefficients. */
 const RAW_ONLY_WITHOUT_COEFFICIENTS = new Set(["PRESSURE", "TEMPERATURE"]);
@@ -210,6 +215,7 @@ export function createFrameBuilder(
   timeline,
   packetOrder,
   generation,
+  packetIds,
 ) {
   const names = generation === "shimmer3r" ? SHIMMER3R_NAME_MAP : null;
   const raws = [];
@@ -325,6 +331,7 @@ export function createFrameBuilder(
       oc.values = values;
       oc.channels = channels;
       oc.plan = plan;
+      oc.packetIds = packetIds ?? null;
       return oc;
     },
   };
