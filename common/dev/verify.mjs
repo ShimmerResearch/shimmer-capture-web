@@ -5412,6 +5412,60 @@ if (CORE) {
 }
 await evaluate(`document.getElementById('btnDiscard').click();`);
 
+/* A register bank typed in its raw field, then a range change (C ABI 47). On
+   host-core the bank is set through the library's setExgRegisters, so the
+   range change is still made on the configuration the session read from the
+   device, which holds the unit's calibration for every range. A bank written
+   as bytes made the next edit start again from the bytes, and the page then
+   patched the calibration block from a second configuration (its "as its
+   session holds it" note); one made again from the bytes also loses the
+   button mode the device was read in (host-core #317). Held to the library's
+   own bytes for the same two edits on the session's configuration. */
+if (CORE) {
+  const exgRaw = await evaluate(`${EXG}${HC_REF}
+    await new Promise(r => setTimeout(r, 300));
+    const input = document.querySelector('#configForm .field[data-field-key="exg1"] input');
+    const was = bank('exg1');
+    const typed = was.slice();
+    typed[3] = typed[3] === '45' ? '15' : '45'; // CH1SET: another PGA gain
+    input.value = typed.join(' ');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    const range = document.querySelector('#configForm .field[data-field-key^="gyroRange"] select');
+    const from = range.value;
+    const to = [...range.options].map(o => o.value).find(v => v !== from && !range.querySelector('option[value="' + v + '"]').disabled);
+    const logFrom = document.querySelectorAll('#log .log-line').length;
+    range.value = to;
+    range.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    const notes = [...document.querySelectorAll('#log .log-line')].slice(logFrom)
+      .map(n => n.textContent).filter(t => /calibration:/.test(t));
+    const image = imageNow();
+    const c = window.mockClient.session.editConfiguration();
+    let ref;
+    try {
+      c.setExgRegisters(0, Uint8Array.from(typed.map(h => parseInt(h, 16))));
+      c.set('gyro_range', Number(to));
+      ref = c.bytes;
+    } finally { c.close(); }
+    const differ = [];
+    for (let i = 0; i < ref.length; i++) if (image[i] !== ref[i]) differ.push(i);
+    document.getElementById('btnDiscard').click();
+    return { was: was.join(' '), now: hex(image.slice(10, 20)), typed: typed.join(' '), from, to, notes, differ };
+  `);
+  check(
+    "a bank typed in its raw field is set through the library, and a range change after it is still made on the device's configuration",
+    exgRaw.now === exgRaw.typed &&
+      exgRaw.from !== exgRaw.to &&
+      exgRaw.notes.length === 0 &&
+      exgRaw.differ.length === 0,
+    `chip 1 ${exgRaw.was} → ${exgRaw.now}; gyro range ${exgRaw.from} → ${exgRaw.to}; ` +
+      `${exgRaw.differ.length ? "differs from the library at " + exgRaw.differ.join(",") : "the library's bytes"}` +
+      (exgRaw.notes.length ? ` | ${exgRaw.notes.join(" | ")}` : ""),
+  );
+}
+
 // ===========================================================================
 // The Test tab: the sensor's own factory self-test, the clock-drift monitor
 // that used to be a page of its own, and the red LED.
