@@ -452,6 +452,7 @@ function formatForControl(field, value) {
  *   refresh: () => void,
  *   setEnabled: (enabled: boolean) => void,
  *   setFieldSupport: (key: string, supported: boolean, reason?: string) => void,
+ *   setFieldOptions: (key: string, options: [number|string, string][]) => boolean,
  *   setPlaceholder: (key: string, text: string) => void,
  *   focusField: (key: string) => void,
  *   destroy: () => void,
@@ -1025,8 +1026,18 @@ export function createConfigForm(host, cfg) {
       refreshDirty();
       return;
     }
+    /* A codec with rules of its own (shimmer-host-core's, DEV-1797) can
+       refuse a value the control offered, with its reason. The bytes are as
+       they were: say why on the field and show what the bytes still hold. */
+    try {
+      codec.writeInfoMemFieldValue(image, field, layout, parsed.value);
+    } catch (e) {
+      showError(entry, e?.message ?? String(e));
+      setControlValue(entry, read(field));
+      refreshDirty();
+      return;
+    }
     clearError(entry);
-    codec.writeInfoMemFieldValue(image, field, layout, parsed.value);
     // Re-show the decode rather than the typed text, so "0a" becomes "0A",
     // " 51 " becomes "51" and a select drops its synthetic option — the
     // control always shows what the bytes now actually say.
@@ -1294,6 +1305,38 @@ export function createConfigForm(host, cfg) {
       entry.wrap.classList.toggle("unsupported", !entry.supported);
       applyEnabled(entry);
       refreshGroupPlacement();
+    },
+
+    /**
+     * Replace a select's options, for a codec whose options follow an edit
+     * (a rate's options follow its low-power mode on shimmer-host-core,
+     * DEV-1797). The field shows what the image holds afterwards; a value no
+     * option lists gets the same temporary option a fresh read would.
+     *
+     * @param {string} key
+     * @param {readonly [number|string, string][]} options
+     * @returns {boolean} whether the options changed
+     */
+    setFieldOptions(key, options) {
+      const entry = entries.get(key);
+      if (!entry || entry.editor || entry.control.tagName !== "SELECT") {
+        return false;
+      }
+      const same =
+        entry.field.options?.length === options.length &&
+        entry.field.options.every(
+          ([v, l], i) =>
+            String(v) === String(options[i][0]) && l === options[i][1],
+        );
+      if (same) return false;
+      entry.field = { ...entry.field, options };
+      entry.control.replaceChildren(
+        ...options.map(([value, text]) =>
+          el("option", { value: String(value) }, text),
+        ),
+      );
+      setControlValue(entry, read(entry.field));
+      return true;
     },
 
     setPlaceholder(key, text) {

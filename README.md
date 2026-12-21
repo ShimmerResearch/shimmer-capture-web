@@ -309,7 +309,7 @@ Two things the page owns rather than the schema:
   sensor holds, read from the two register banks and the ExG bits of the sensor
   bitmap, and every edit goes straight back into those bytes, so the raw banks
   in the ExG group and the block always agree, and it owns the ExG bits so two controls
-  can never fight over them. Off clears the ExG bits and keeps the registers.
+  can never fight over them. Off clears the ExG bits and, on the web SDK engine, keeps the registers.
   On a Shimmer3 with an ExG board, changing the sampling rate moves both chips'
   data rate with it, as the Java driver and shimmer-host-core do.
   Apply writes the image, then the banks to the chips again, so the stream is
@@ -320,6 +320,44 @@ Two things the page owns rather than the schema:
   which carries nothing there. A recording keeps the SDK's column names (`Exg1_CH1_24Bit`).
 - **The sensor rules.** A Shimmer3R has more sensors than it has ADC inputs, so
   some combinations are impossible; see below.
+
+### The Configure tab on host-core
+
+On the host-core engine every edit in the tab goes through the library's own
+configuration editor (DEV-1797), so the bytes Apply writes are the library's.
+The tab looks the same on both engines: the same groups, labels, sensor boxes
+and ExG panel. Underneath, these follow the library's rules, which are the Java
+driver's (Consensys):
+
+- **What moves with what.** A range, rate or sensor change can move other
+  bytes, as Consensys moves them: the IMU rate after the sampling rate, the
+  wide-range accel's mode, the expansion power a sensor needs, the ExG
+  registers. Each such change is logged as a `derived …` line naming the
+  setting, the old and new value and the edit that caused it.
+- **Which sensors a board carries.** A sensor the board lacks stays in the
+  grid, greyed, with the library's reason and the board's SR number. On a
+  Shimmer3R an ExG board before SR47 revision 3 has no ExG or respiration, and
+  the GSR+ board offers PPG (on internal ADC A1) in place of INT A2 and INT A3.
+- **ExG Off** writes the registers the Java driver writes for off, rather than
+  keeping the last mode's.
+- **A range change** writes the calibration the sensor holds for the new range
+  into the image, as Consensys does. A calibration typed into the image's
+  calibration block is kept until that sensor's range changes (or, for the
+  wide-range accel, until it is turned off): the library has no way to take a
+  typed calibration, so the new range's comes from the sensor. Docked or on USB-C the
+  sensor sends no calibration, so the new range gets the library's default.
+- **High-Performance Mode** of the wide-range accel is read-only: Low-Power
+  Mode sets it, as in the Java driver.
+- **Three settings only the library has** are in SD Logging: RTC Error LEDs,
+  SD Error LEDs and Stop Logging On Low Battery.
+- **The pressure resolutions** are the fitted part's own, on both engines: a
+  BMP390's six or a BMP581's eight.
+
+The sampling rate, the register banks, the calibration blocks and the
+multi-sensor sync settings stay on the web SDK's codec, because the library
+edits them only through its own controls. On the web SDK engine the tab keeps
+its own rules, and a Shimmer3 with the MPU9x50 gets its gyro/accel rate
+derived from the sampling rate as the Java driver derives it.
 
 ### Which sensors can be enabled together
 

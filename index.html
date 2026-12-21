@@ -1501,6 +1501,17 @@
       } from "./common/host-core/client.js";
       import { HostCoreDockClient } from "./common/host-core/dock-client.js";
       import {
+        EXG_KNOB_SETTING,
+        EXG_MODE_SENSOR,
+        SENSOR_FOR_BIT_KEY,
+        createHostCoreConfigEditor,
+        extraSensorLabel,
+        extraSensors,
+        hostCoreCodec,
+        hostCoreFieldsFor,
+        mergeOptions,
+      } from "./common/host-core/config-edit.js";
+      import {
         createEngineMeter,
         formatEngineSnapshot,
       } from "./common/engine-meter.js";
@@ -2146,6 +2157,23 @@
        * follows it, as the Java driver's setExGRateFromFreq does (followRateWithExg).
        */
       let exgRateSeenHz = null;
+      /**
+       * On the host-core engine, the tab's editor over the library's
+       * `Configuration` (common/host-core/config-edit.js, DEV-1797): every
+       * setting, sensor, rate and ExG edit is made by the library's rules.
+       * null on the web SDK engine, and on host-core before a device's
+       * configuration has been read.
+       */
+      let hcEditor = null;
+      /** The form's field accessors: the web SDK's, or the library's over
+       * them on the host-core engine (`hostCoreCodec`). */
+      let fieldCodec = null;
+      /** The image as the last edit left it, on host-core: what the next
+       * edit's derived changes are read against. */
+      let hcSettled = null;
+      /** The library's names and the page's labels for them (`pageWords`),
+       * built on first use after the form and the grid are (re)built. */
+      let pageWordsTable = null;
 
       /** Set once per stream, from the first frame. */
       let csvColumns = null;
@@ -3837,17 +3865,22 @@
 
       function buildSensorGrid() {
         exgPanel = null;
+        pageWordsTable = null;
         const grid = el("div", { class: "sensor-groups" });
         for (const group of SENSOR_GROUPS) {
           const bits = group.keys
             .map((key) => [key, sdk.SensorBitmapShimmer3?.[key] ?? 0])
             .filter(([, bit]) => bit !== 0);
-          if (!bits.length) continue;
+          /* On host-core, the library's sensors the grid has no box for
+                   (PPG, the bridge-amp board's two) join the Biophysical card. */
+          const extra = group.id === "bio" ? libraryOnlySensorBoxes() : [];
+          if (!bits.length && !extra.length) continue;
           grid.appendChild(
             el(
               "div",
               { class: "sensor-group" },
               el("h3", {}, group.title),
+              extra,
               bits.map(([key, bit]) =>
                 el(
                   "label",
@@ -3994,8 +4027,7 @@
           fingerprint: $("micFingerprint").checked,
           raw: $("micRaw").checked,
         });
-        sdk.writeInfoMemFieldValue(form.getImage(), field, layout, mode);
-        form.refresh();
+        writeField("audioMode", mode);
         afterImageEdit();
       }
 
@@ -4007,13 +4039,7 @@
       function onSoundLevelToggle() {
         const field = fields.find((f) => f.key === "soundLevel");
         if (!field || !form || !layout) return;
-        sdk.writeInfoMemFieldValue(
-          form.getImage(),
-          field,
-          layout,
-          $("micSoundLevel").checked ? 1 : 0,
-        );
-        form.refresh();
+        writeField("soundLevel", $("micSoundLevel").checked ? 1 : 0);
         afterImageEdit();
       }
 
@@ -4029,6 +4055,11 @@
       function onMarkerToggle(event) {
         const at = layout?.idxButtonLogMode;
         if (at === undefined || !form) return;
+        if (hcEditor) {
+          onMarkerToggleLibrary(event.target);
+          afterImageEdit();
+          return;
+        }
         const image = form.getImage();
         let byte = sdk.correctButtonLogMode(image[at]);
         if (event.target.id === "markerTtl") {
@@ -4058,6 +4089,11 @@
       function onButtonLoggingChange(event) {
         const at = layout?.idxButtonLogMode;
         if (at === undefined || !form) return;
+        if (hcEditor) {
+          onButtonLoggingLibrary(event.target.value);
+          afterImageEdit();
+          return;
+        }
         const image = form.getImage();
         const settings = sdk.decodeButtonLogMode(image[at]);
         const mode = sdk.joinButtonMode({
@@ -4151,6 +4187,11 @@
       }
 
       function onSensorToggle(event) {
+        if (hcEditor) {
+          const box = event?.currentTarget ?? event?.target;
+          if (box) onSensorToggleLibrary(box);
+          return;
+        }
         const before = sensorsFromImage();
 
         if (!HAS_SENSOR_RULES) {
@@ -4163,6 +4204,7 @@
           log.log(`sensor bitmap now ${hexMask(mask)}`);
           deriveImuRate({
             enableChanged: imuEnabled(mask) !== imuEnabled(before),
+            before,
           });
           deriveWrAccel({
             enableChanged: wrAccelEnabled(mask) !== wrAccelEnabled(before),
@@ -4197,6 +4239,7 @@
         deriveImuRate({
           enableChanged:
             imuEnabled(result.enabledSensors) !== imuEnabled(before),
+          before,
         });
         deriveWrAccel({
           enableChanged:
@@ -4234,10 +4277,19 @@
        * an enable clears it — mirroring
        * `setDefaultLSM6DSVGyroSensorConfig`, the one place the driver does.
        *
-       * @param {{enableChanged?: boolean}} [opts]
+       * A Shimmer3's MPU9x50 (MPU9150, or the ICM-20948 on the new IMU) is
+       * derived the same way, by `deriveMpu9x50Rate`.
+       *
+       * @param {{enableChanged?: boolean, before?: number}} [opts] `before`:
+       *   the sensor bitmap before the toggle, when there was one
        */
       function deriveImuRate(opts = {}) {
-        if (!form || !layout) return;
+        // On host-core the library derives every rate (setSamplingRate).
+        if (!form || !layout || hcEditor) return;
+        if (fields.some((f) => f.key === "imuRate.mpu9x50")) {
+          deriveMpu9x50Rate(opts);
+          return;
+        }
         const field = fields.find((f) => f.key === "imuRate.lsm6dsv");
         if (!field) return; // not a Shimmer3R layout
         const divider = Number(fieldValue("samplingRate"));
@@ -4271,6 +4323,68 @@
       }
 
       /**
+       * Re-derive a Shimmer3's MPU9x50 sample-rate divider (ConfigSetupByte1)
+       * from the sampling rate, as the Java driver's
+       * `setMPU9150GyroAccelRateFromFreq` does whenever the rate or the gyro
+       * changes: `floor(8000 / rate - 1)`, or 255 (low power) with neither the
+       * gyro nor the MPU9x50's accelerometer on.
+       *
+       * - **The gyro turned on or off** applies
+       *   `setDefaultMpu9150GyroSensorConfig` (`deriveMpu9x50RateOnEnableChange`):
+       *   with the MPU accel off, on takes the chip out of low power and off
+       *   puts it in.
+       * - **The MPU accel turned on** takes it out of low power, as the
+       *   page never picks a rate below the sampling rate for a sensor it
+       *   turns on.
+       * - **A sampling-rate change** re-derives the divider and keeps a low
+       *   power the stored divider says the chip is in (255), as the driver
+       *   reads it back (`checkLowPowerGyro`).
+       *
+       * @param {{before?: number}} opts
+       */
+      function deriveMpu9x50Rate(opts) {
+        if (typeof sdk.deriveMpu9x50GyroAccelRate !== "function") return;
+        const field = fields.find((f) => f.key === "imuRate.mpu9x50");
+        if (!field) return;
+        const samplingRateHz = sdk.samplingRateHzFromDivider(
+          Number(fieldValue("samplingRate")),
+        );
+        if (samplingRateHz === null) return;
+        const bits = sdk.SensorBitmapShimmer3;
+        const mask = sensorsFromImage();
+        const was = opts.before ?? mask;
+        const gyro = (mask & bits.SENSOR_GYRO) !== 0;
+        const accelBit = bits.SENSOR_ACCEL_ALT ?? 0;
+        const accel = (mask & accelBit) !== 0;
+        const before = Number(fieldValue("imuRate.mpu9x50"));
+        const lowPower = before === (sdk.MPU9X50_RATE_LOW_POWER ?? 255);
+        let next;
+        if (((was & bits.SENSOR_GYRO) !== 0) !== gyro) {
+          next = sdk.deriveMpu9x50RateOnEnableChange({
+            gyroEnabled: gyro,
+            accelEnabled: accel,
+            samplingRateHz,
+            lowPower,
+          });
+        } else {
+          const accelTurnedOn = accel && (was & accelBit) === 0;
+          next = sdk.deriveMpu9x50GyroAccelRate({
+            enabled: gyro || accel,
+            samplingRateHz,
+            lowPower: lowPower && !accelTurnedOn,
+          });
+        }
+        if (next === before) return;
+        sdk.writeInfoMemFieldValue(form.getImage(), field, layout, next);
+        // `refresh`, not `setImage`, for the reason deriveImuRate gives.
+        form.refresh();
+        log.log(
+          `derived MPU9x50 Gyro/Accel Rate ${before} → ${next} ` +
+            `(gyro ${gyro ? "on" : "off"}, MPU accel ${accel ? "on" : "off"} at ${samplingRateHz.toFixed(1)} Hz)`,
+        );
+      }
+
+      /**
        * Re-derive the Shimmer3R wide-range accelerometer (LIS2DW12) the way
        * Consensys does (DEV-1563).
        *
@@ -4297,7 +4411,7 @@
        * @param {{enableChanged?: boolean}} [opts]
        */
       function deriveWrAccel(opts = {}) {
-        if (!form || !layout) return;
+        if (!form || !layout || hcEditor) return;
         if (typeof sdk.deriveLis2dw12AccelRate !== "function") return;
         if (!fields.some((f) => f.key === "wrAccelRate.lis2dw12")) return; // not a Shimmer3R layout
         const divider = Number(fieldValue("samplingRate"));
@@ -4345,6 +4459,10 @@
 
       /** Push the image's sensor bits back into the checkboxes. */
       function syncSensorGrid() {
+        if (hcEditor) {
+          syncSensorGridLibrary();
+          return;
+        }
         const mask = sensorsFromImage();
         for (const box of document.querySelectorAll("[data-sensor-bit]")) {
           box.checked = (mask & Number(box.dataset.sensorBit)) !== 0;
@@ -4378,13 +4496,20 @@
       /**
        * Write both banks into the working image. Through `form.refresh()`, as
        * `writeDerivedExpPower` does, so the raw bank fields redraw and show as
-       * changed without a synthetic edit event.
+       * changed without a synthetic edit event. On host-core, through the
+       * library's setExgRegisters, so the edit keeps the device's calibrations
+       * and the button mode it was read in, which a configuration made again
+       * from the bytes would lose (C ABI 47).
        */
       function exgBanksToImage(banks) {
         const image = form?.getImage();
         if (!image || !layout) return;
-        image.set(banks.exg1, layout.idxExg1);
-        image.set(banks.exg2, layout.idxExg2);
+        if (hcEditor) {
+          hcEditor.setExgBanks(image, banks);
+        } else {
+          image.set(banks.exg1, layout.idxExg1);
+          image.set(banks.exg2, layout.idxExg2);
+        }
         form.refresh();
       }
 
@@ -4458,8 +4583,10 @@
         exgPanel.sync({
           state: deviceImage ? exgStateFrom() : null,
           enabled: !!form && !!client && !!deviceImage,
-          gate: exgGate(),
-          respiration: exgRespirationAvailability(),
+          gate: hcEditor ? exgGateLibrary() : exgGate(),
+          respiration: hcEditor
+            ? exgRespirationLibrary()
+            : exgRespirationAvailability(),
           pendingResolution: exgPendingResolution,
         });
       }
@@ -4473,6 +4600,8 @@
        * image: a configuration as read is never rewritten.
        */
       function followRateWithExg() {
+        // On host-core the library's setSamplingRate keeps the ExG rate.
+        if (hcEditor) return;
         const hz = imageRateHz();
         if (!Number.isFinite(hz)) return;
         if (exgRateSeenHz === null || hz === exgRateSeenHz) {
@@ -4505,6 +4634,11 @@
         const state = exgStateFrom();
         if (!state) return;
         try {
+          if (hcEditor) {
+            onExgEditLibrary(edit, state);
+            afterImageEdit();
+            return;
+          }
           switch (edit.kind) {
             case "mode":
               exgSetMode(edit.preset, state);
@@ -4666,7 +4800,7 @@
       function fieldValue(key, image = form?.getImage()) {
         const field = fields.find((f) => f.key === key);
         if (!field || !image || !layout) return undefined;
-        return sdk.readInfoMemFieldValue(image, field, layout);
+        return fieldCodec.readInfoMemFieldValue(image, field, layout);
       }
 
       /**
@@ -4715,6 +4849,680 @@
       }
 
       // =====================================================================
+      // The host-core engine's editor (DEV-1797)
+      //
+      // On shimmer-host-core the tab edits through the library's
+      // `Configuration`, so every rule is the library's: what a sensor turns
+      // off or on with it, the rates derived from the sampling rate, the ExG
+      // modes, the firmware's checks before a write. The page keeps its own
+      // controls and words; config-edit.js joins them to the library.
+      // =====================================================================
+
+      /**
+       * The editor for the connected device, or null: on the web SDK engine,
+       * and on host-core before the library has read a configuration.
+       */
+      function createHostCoreEditor(sdkFields) {
+        if (engine !== "core" || !hostCore) return null;
+        const session = client?.session;
+        if (typeof session?.editConfiguration !== "function") return null;
+        const identity =
+          session.deviceIdentity ?? session.protocol?.deviceIdentity ?? null;
+        if (!identity) return null;
+        const probe = session.editConfiguration();
+        if (!probe) return null;
+        probe.close();
+        const blocks = sdkFields
+          .filter((f) => f.kind === "bytes21")
+          .map((f) => ({
+            key: f.key,
+            start: sdk.resolveFieldIndex(f, layout),
+            length: 21,
+          }))
+          .filter((b) => typeof b.start === "number");
+        return createHostCoreConfigEditor({
+          lib: hostCore.lib,
+          api: hostCore.api,
+          session,
+          identity,
+          features: () => ({ eventChannel, audio }),
+          blocks,
+          note: (line) => log.log(line),
+        });
+      }
+
+      /**
+       * The pressure part fitted, for the web SDK's pressure options
+       * (`infoMemFieldsFor`'s `pressureSensor`): the part the sensor named in
+       * its pressure calibration reply (0xA7), once read; before that, on a
+       * Shimmer3R, the firmware's SR-number rule (`isBmp581PresentPerSrNumber`:
+       * a BMP581, or else the BMP390). null leaves the web SDK's default: a
+       * Shimmer3's IMU generation decides.
+       */
+      function pressureSensorKind() {
+        const named = client?.pressureCalibration?.sensor;
+        if (named) return named;
+        if (
+          context?.hardwareVersion === 10 &&
+          typeof sdk.isBmp581PresentPerSrNumber === "function"
+        ) {
+          try {
+            return sdk.isBmp581PresentPerSrNumber({ ...context, board: srBoard })
+              ? "bmp581"
+              : "bmp390";
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      }
+
+      /**
+       * The pressure options again, once the sensor has named its part (the
+       * calibration reply comes after the form is built). On host-core the
+       * library's options already follow the part its session read, and the
+       * page's labels for that part are what they are merged with.
+       */
+      function syncPressureOptions() {
+        if (!form || !layout) return;
+        const kind = pressureSensorKind();
+        const fresh = sdk
+          .infoMemFieldsFor(generation, layout, { pressureSensor: kind })
+          .find((f) => f.key.startsWith("pressureOversampling"));
+        const mine = fields.find((f) => f.key === fresh?.key);
+        if (!fresh || !mine || !fresh.options) return;
+        if (hcEditor) {
+          syncHostCoreOptions();
+          return;
+        }
+        if (form.setFieldOptions(mine.key, fresh.options)) {
+          mine.options = fresh.options;
+          log.log(`pressure resolution: the ${kind ?? "default"} part's options`);
+        }
+      }
+
+      /** The image the form's options are first read from: the device's. */
+      function hcEditorImage() {
+        const bytes = client?.session?.configuration;
+        const image = new Uint8Array(IMAGE_BYTES).fill(0xff);
+        if (bytes?.length) image.set(bytes.subarray(0, IMAGE_BYTES));
+        return image;
+      }
+
+      /** The library's reading of the working image. Never close it. */
+      function hcView(image = form?.getImage()) {
+        return hcEditor.view(image);
+      }
+
+      /**
+       * One edit of the working image through the library, then the form
+       * re-read. Returns what `fn` returns; a refusal throws with the
+       * library's reason and leaves the image as it was.
+       */
+      function hcEdit(fn) {
+        const result = hcEditor.edit(form.getImage(), fn);
+        form.refresh();
+        return result;
+      }
+
+      /** A field's value written through the form's codec (the library's on
+       * host-core), then the form re-read. */
+      function writeField(key, value) {
+        const field = fields.find((f) => f.key === key);
+        if (!field || !form || !layout) return false;
+        fieldCodec.writeInfoMemFieldValue(form.getImage(), field, layout, value);
+        form.refresh();
+        return true;
+      }
+
+      /** The options that follow the image (a rate's follow its low-power
+       * mode) or the device (the pressure part, once the library has read
+       * it), read again after every edit. */
+      function syncHostCoreOptions() {
+        if (!hcEditor || !form) return;
+        const settings = new Map(hcView().settings.map((s) => [s.key, s]));
+        for (const f of fields) {
+          if (!f.hcKey || f.hcMissing || !f.options) continue;
+          const s = settings.get(f.hcKey);
+          if (!s?.options?.length) continue;
+          if (f.key.startsWith("pressureOversampling"))
+            f.pageOptions = pressurePageOptions(f, s.options.length);
+          const merged = mergeOptions(f.pageOptions, s.options);
+          if (form.setFieldOptions(f.key, merged)) f.options = merged;
+        }
+      }
+
+      /**
+       * The page's labels for the pressure part the library's options are
+       * for. The library names no part, but offers the fitted part's options:
+       * the BMP390's six or the BMP581's eight. The labels are those of the
+       * part with as many, else the ones the field has.
+       */
+      function pressurePageOptions(field, count) {
+        for (const pressureSensor of ["bmp581", "bmp390", "bmp280", "bmp180"]) {
+          let options;
+          try {
+            options = sdk
+              .infoMemFieldsFor(generation, layout, { pressureSensor })
+              .find((x) => x.key === field.key)?.options;
+          } catch {
+            options = null;
+          }
+          if (options?.length === count) return options;
+        }
+        return field.pageOptions;
+      }
+
+      /** The library's sensor behind a grid box. */
+      function hcSensorOf(box) {
+        return box.dataset.hcSensor ?? SENSOR_FOR_BIT_KEY[box.dataset.sensorKey];
+      }
+
+      /** The sampling rate in the form, in words ("256.0"), or "?". */
+      function samplingRateText() {
+        const hz = sdk.samplingRateHzFromDivider(Number(fieldValue("samplingRate")));
+        return hz === null ? "?" : hz.toFixed(1);
+      }
+
+      /**
+       * Log the fields the library moved beyond the one edited (`skip`), in
+       * the page's words, as the web SDK path logs its derivations: "derived
+       * WR Accel Rate Power-down → 400.0Hz, … (wide-range accel enabled at
+       * 256.0 Hz)". The library's own notes name its keys; this names the
+       * fields the form shows. A register bank or calibration block is named,
+       * not spelled out.
+       */
+      function logLibraryDerived(why, skip = []) {
+        if (!hcEditor || !hcSettled || !form) return;
+        const now = form.getImage();
+        const changed = [];
+        const rewritten = [];
+        for (const f of fields) {
+          if (skip.includes(f.key)) continue;
+          const a = fieldCodec.readInfoMemFieldValue(hcSettled, f, layout);
+          const b = fieldCodec.readInfoMemFieldValue(now, f, layout);
+          if (sameFieldValue(a, b)) continue;
+          if (f.kind === "bytes10" || f.kind === "bytes21") rewritten.push(f.label);
+          else
+            changed.push(
+              `${f.label} ${displayValueIn(f, a, hcSettled)} → ${displayValueIn(f, b, now)}`,
+            );
+        }
+        if (rewritten.length) changed.push(`${rewritten.join(" and ")} rewritten`);
+        if (changed.length)
+          log.log(`derived ${changed.join(", ")} (${why}), by shimmer-host-core`);
+      }
+
+      /**
+       * The library's text in the page's words: its sensor names and setting
+       * keys ("int_exp_adc_a13", "internal_exp_power") replaced by the labels
+       * the page shows for them (the grid's boxes, the ExG card's modes, the
+       * form's fields). The page keeps its own labels (DEV-1797 decision 14),
+       * so the library's notes, problems and refusals name what is on screen.
+       */
+      function pageWords(text) {
+        if (!hcEditor || !text) return text;
+        if (!pageWordsTable) {
+          const pairs = new Map();
+          for (const box of document.querySelectorAll("[data-sensor-key]")) {
+            const name = hcSensorOf(box);
+            const label = box.closest("label")?.textContent?.trim();
+            if (name && label) pairs.set(name, label);
+          }
+          /* The ExG card's tile names; a tile's label also holds its leads. */
+          const exgNames = {
+            ecg: "ECG",
+            emg: "EMG",
+            exg_test: "ExG Test",
+            exg_respiration: "Respiration",
+            exg_three_unipolar: "Three Unipolar Inputs",
+          };
+          for (const name of Object.values(EXG_MODE_SENSOR)) {
+            if (exgNames[name] && !pairs.has(name)) pairs.set(name, exgNames[name]);
+          }
+          for (const f of fields) {
+            if (f.hcKey && f.label && !pairs.has(f.hcKey)) pairs.set(f.hcKey, f.label);
+          }
+          /* The ExG card's settings, which are rows of its own, not fields. */
+          pairs.set("exg_gain", "ExG gain");
+          pairs.set("exg_resolution", "ExG resolution");
+          pairs.set("exg_rate", "ExG data rate");
+          for (const chip of [1, 2])
+            for (const ch of [1, 2])
+              pairs.set(`exg_chip${chip}_ch${ch}_gain`, `ExG chip ${chip} CH${ch} gain`);
+          for (const [knob, key] of Object.entries(EXG_KNOB_SETTING)) {
+            const label = sdk.EXG_KNOBS?.[knob]?.label;
+            if (label && !pairs.has(key)) pairs.set(key, `ExG ${label}`);
+          }
+          const keys = [...pairs.keys()].sort((a, b) => b.length - a.length);
+          pageWordsTable = {
+            pairs,
+            re: keys.length ? new RegExp(`\\b(${keys.join("|")})\\b`, "g") : null,
+          };
+        }
+        const { re, pairs } = pageWordsTable;
+        return re ? text.replace(re, (k) => pairs.get(k)) : text;
+      }
+
+      /**
+       * A refusal of the library's with the board's SR code beside it. The
+       * library names the board and the revision a sensor needs ("from
+       * revision 3; this one is Bridge Amplifier+ (SR49)"), not the revision
+       * this board is, which is the half that says why.
+       */
+      function withBoard(why) {
+        why = pageWords(why);
+        if (!why || !srBoard || srBoard.boardId == null) return why;
+        const code = `SR${srBoard.boardId}-${srBoard.boardRev ?? 0}-${srBoard.specialRev ?? 0}`;
+        return why.includes(code) ? why : `${why} (this board: ${code})`;
+      }
+
+      /** A rules note from the library's notes, for the banner. */
+      function libraryNote(lead, notes) {
+        return notes.length
+          ? { lead, changes: notes.map((n) => ({ reason: pageWords(n) })) }
+          : null;
+      }
+
+      /** A sensor box moved, on host-core: the library's setSensorEnabled. */
+      function onSensorToggleLibrary(box) {
+        const name = hcSensorOf(box);
+        const label = box.closest("label")?.textContent?.trim() || name;
+        let notes;
+        try {
+          notes = hcEdit((c) => c.setSensorEnabled(name, !!box.checked));
+        } catch (e) {
+          log.warn(`sensor ${label}: ${pageWords(e.message)}`);
+          showToast(pageWords(e.message), "warn");
+          afterImageEdit();
+          return;
+        }
+        log.log(`sensor bitmap now ${hexMask(sensorsFromImage())}`);
+        for (const n of notes) log.log(`sensor rule: ${pageWords(n)}`);
+        const what = name === "accel_wr" ? "wide-range accel" : label;
+        logLibraryDerived(
+          `${what} ${box.checked ? "enabled" : "disabled"} at ${samplingRateText()} Hz`,
+        );
+        pendingRuleNote = libraryNote(
+          `${label} ${box.checked ? "enabled" : "disabled"}:`,
+          notes,
+        );
+        afterImageEdit();
+      }
+
+      /** The grid from the library: each box as its sensor stands, greyed
+       * with the library's reason where the device cannot have it. A box that
+       * is ticked is never greyed, so it can still be turned off. */
+      function syncSensorGridLibrary() {
+        const c = hcView();
+        const have = new Set(c.sensors);
+        const mask = sensorsFromImage();
+        for (const box of document.querySelectorAll("[data-sensor-key]")) {
+          const name = hcSensorOf(box);
+          if (name && have.has(name)) box.checked = c.sensorEnabled(name);
+          else if (box.dataset.sensorBit)
+            box.checked = (mask & Number(box.dataset.sensorBit)) !== 0;
+          const why = !name
+            ? "shimmer-host-core has no such sensor."
+            : withBoard(
+                c.sensorUnavailable(name) ??
+                  (have.has(name) ? null : "This device has no such sensor."),
+              );
+          box.disabled = !!why && !box.checked;
+          const label = box.closest("label");
+          if (label) {
+            const bit = box.dataset.sensorBit
+              ? ` — bitmap ${hexMask(Number(box.dataset.sensorBit))}`
+              : "";
+            label.title = [`${name ?? box.dataset.sensorKey}${bit}`, why]
+              .filter(Boolean)
+              .join("\n");
+          }
+        }
+      }
+
+      /** The library's sensors the grid has no box for (PPG, the bridge-amp
+       * board's resistance amplifier and skin temperature probe), as boxes. */
+      function libraryOnlySensorBoxes() {
+        if (!hcEditor) return [];
+        return extraSensors(hcView(hcEditorImage())).map((name) =>
+          el(
+            "label",
+            {},
+            el("input", {
+              type: "checkbox",
+              dataset: { sensorKey: `hc:${name}`, hcSensor: name },
+              onchange: onSensorToggle,
+            }),
+            extraSensorLabel(name),
+          ),
+        );
+      }
+
+      /** One edit from the ExG block, on host-core: the library's modes and
+       * named settings. */
+      function onExgEditLibrary(edit, state) {
+        const lib = hcView();
+        switch (edit.kind) {
+          case "mode": {
+            const before = describeExgState(state);
+            let notes;
+            if (edit.preset === "off") {
+              notes = hcEdit((c) => c.setExgMode(-1));
+            } else {
+              const sensor = EXG_MODE_SENSOR[edit.preset];
+              const i = lib.exgModes.findIndex((m) => m.sensor === sensor);
+              if (i < 0)
+                throw new RangeError(`This device has no ExG mode ${edit.preset}.`);
+              const width =
+                state.preset !== "off" && state.resolution
+                  ? state.resolution
+                  : exgPendingResolution;
+              notes = hcEdit((c) => {
+                const n = c.setExgMode(i);
+                const want = width === "24bit" ? 1 : 0;
+                if (c.get("exg_resolution") !== want)
+                  c.set("exg_resolution", want);
+                return n;
+              });
+            }
+            const now = describeExgState(exgStateFrom());
+            for (const n of notes) log.log(`sensor rule: ${pageWords(n)}`);
+            pendingRuleNote = libraryNote(
+              edit.preset === "off" ? "ExG turned off:" : `ExG ${now} selected:`,
+              notes,
+            );
+            log.log(`ExG: ${before} → ${now}, by shimmer-host-core's rules`);
+            return;
+          }
+          case "resolution": {
+            exgPendingResolution = edit.resolution;
+            const text = edit.resolution === "24bit" ? "24-bit" : "16-bit";
+            if (state.preset === "off") {
+              log.log(`ExG: the next mode will stream at ${text}`);
+              return;
+            }
+            hcEdit((c) =>
+              c.set("exg_resolution", edit.resolution === "24bit" ? 1 : 0),
+            );
+            log.log(`ExG: ${text} on every enabled chip`);
+            return;
+          }
+          case "gain":
+            hcEdit((c) => c.set("exg_gain", edit.setting));
+            log.log(`ExG: gain ${gainLabel(edit.setting)} on all four channels`);
+            return;
+          case "knob": {
+            const what = sdk.EXG_KNOBS?.[edit.field]?.label ?? edit.field;
+            const key =
+              edit.field === "dataRate"
+                ? "exg_rate"
+                : EXG_KNOB_SETTING[edit.field];
+            if (!key) {
+              /* A register the library names no setting for: written as the
+                 raw banks are, through the web SDK's knob table. */
+              exgSetKnobs(
+                [{ field: edit.field, value: edit.value }],
+                `${what} changed (a register shimmer-host-core has no setting for)`,
+              );
+              return;
+            }
+            hcEdit((c) => c.set(key, edit.value));
+            log.log(`ExG: ${what} changed`);
+            return;
+          }
+        }
+      }
+
+      /** Whether the device has ExG at all, by the library. */
+      function exgGateLibrary() {
+        const c = hcView();
+        if (c.exgModes.length) return { blocked: false, reason: "" };
+        return {
+          blocked: true,
+          reason: withBoard(
+            c.sensorUnavailable("ecg") ?? "This device has no ExG front end.",
+          ),
+        };
+      }
+
+      /** Respiration, by the library: it needs the SR47 ExG board. */
+      function exgRespirationLibrary() {
+        const c = hcView();
+        const why = c.sensorUnavailable("exg_respiration");
+        const has = c.exgModes.some((m) => m.sensor === "exg_respiration");
+        return has && !why
+          ? { available: true, reason: "" }
+          : {
+              available: false,
+              reason: withBoard(
+                why ?? "This device's ExG board has no respiration circuit.",
+              ),
+            };
+      }
+
+      /** The library's choices of what a press does, matched to the page's
+       * (the same four, in the same order: as before first). */
+      function hcLogging(pageValue) {
+        const i = sdk.BUTTON_LOGGING_OPTIONS.findIndex(([v]) => v === pageValue);
+        return hostCore.api.buttonLoggingOptions(hostCore.lib)[i]?.value ?? i;
+      }
+      function pageLogging(hcValue) {
+        const i = hostCore.api
+          .buttonLoggingOptions(hostCore.lib)
+          .findIndex((o) => o.value === hcValue);
+        return sdk.BUTTON_LOGGING_OPTIONS[i]?.[0] ?? hcValue;
+      }
+
+      /** An event-marker box, on host-core: "ttl_input", or press recording
+       * in "button_mode" by the library's withPressRecording. */
+      function onMarkerToggleLibrary(target) {
+        const api = hostCore.api;
+        const lib = hostCore.lib;
+        if (target.id === "markerTtl") {
+          hcEdit((c) => c.set("ttl_input", target.checked ? 1 : 0));
+          return;
+        }
+        const mode = hcView().get("button_mode");
+        const before = api.splitButtonMode(lib, mode).logging;
+        const next = target.checked
+          ? api.withPressRecording(lib, mode, fieldValue("buttonStart") === 1)
+          : api.joinButtonMode(lib, false, before);
+        if (next === null) return;
+        hcEdit((c) => c.set("button_mode", next & 0x07));
+        const after = api.splitButtonMode(lib, next).logging;
+        if (after !== before) {
+          log.log(
+            `Button presses recorded: Button Starts and Stops Logging moves from ` +
+              `"${buttonLoggingLabel(pageLogging(before))}" to "${buttonLoggingLabel(pageLogging(after))}", ` +
+              `so a marker press can never stop a recording`,
+          );
+        }
+      }
+
+      /** Button Starts and Stops Logging, on host-core. */
+      function onButtonLoggingLibrary(pageValue) {
+        const api = hostCore.api;
+        const lib = hostCore.lib;
+        const mode = hcView().get("button_mode");
+        const next = api.joinButtonMode(
+          lib,
+          api.splitButtonMode(lib, mode).recordsPresses,
+          hcLogging(pageValue),
+        );
+        if (next !== null) hcEdit((c) => c.set("button_mode", next));
+      }
+
+      /**
+       * The firmware's checks before a write, by the library
+       * (`applyFirmwareRules`): the TCXO bit, and bytes 232 and 233 where the
+       * device said it has them. False where the link's library has no such
+       * call (the dock's), so the web SDK's checks are made instead.
+       */
+      function conformWithLibrary() {
+        if (!hcEditor || !form) return false;
+        const protocol = client?.session?.protocol;
+        if (typeof protocol?.applyFirmwareRules !== "function") {
+          log.log(
+            "firmware rules: shimmer-host-core's dock link has no applyFirmwareRules, so the web SDK's checks of bytes 232 and 233 and the TCXO bit are made",
+          );
+          return false;
+        }
+        const changed = hcEdit((c) => c.applyFirmwareRules(protocol));
+        if (changed) {
+          log.log(
+            `firmware rules: ${changed} byte${changed === 1 ? "" : "s"} set as the sensor will, by shimmer-host-core`,
+          );
+          afterImageEdit();
+        }
+        return true;
+      }
+
+      /**
+       * What the library says a configuration breaks, in two parts: the rates
+       * (an IMU or the wide-range accel slower than the sampling rate), for
+       * the rate note, and the rest, for the rules banner. A rate problem is
+       * one that goes when the sampling rate is low enough for every sensor.
+       */
+      function problemsOf(c) {
+        const all = c.problems;
+        if (!all.length) return { rates: [], rules: [] };
+        const slow = hcEditor.scratch(c.bytes);
+        let left = all;
+        try {
+          slow.setSamplingRate(1);
+          left = slow.problems;
+        } catch {
+          /* A rate the library refuses leaves every problem a rule. */
+        } finally {
+          slow.close();
+        }
+        return {
+          rates: all.filter((p) => !left.includes(p)),
+          rules: all.filter((p) => left.includes(p)),
+        };
+      }
+
+      /** `problemsOf` the working image. */
+      function libraryProblems(image = form?.getImage()) {
+        return problemsOf(hcView(image));
+      }
+
+      /**
+       * The grid's sensors the library does not list for this device (an
+       * internal ADC channel a Shimmer3R GSR+ board lacks) whose bit is set:
+       * the library cannot turn off what it does not have, so their bits are
+       * cleared, unless a sensor it does list shares the bit and is on.
+       */
+      function clearUnlistedSensorBits(notes) {
+        const c = hcView();
+        const have = new Set(c.sensors);
+        const bitOf = (key) => sdk.SensorBitmapShimmer3?.[key] ?? 0;
+        const before = sensorsFromImage();
+        let mask = before;
+        for (const [key, name] of Object.entries(SENSOR_FOR_BIT_KEY)) {
+          const bit = bitOf(key);
+          if (have.has(name) || !bit || !(mask & bit)) continue;
+          const shared = Object.entries(SENSOR_FOR_BIT_KEY).some(
+            ([k, n]) =>
+              k !== key && bitOf(k) === bit && have.has(n) && c.sensorEnabled(n),
+          );
+          if (shared) continue;
+          mask &= ~bit;
+          notes.push(
+            `${name} turned off: ${c.sensorUnavailable(name) ?? "this device has no such sensor"}`,
+          );
+        }
+        if (mask === before) return;
+        sensorsToImage(mask);
+        form.refresh();
+      }
+
+      /**
+       * The Fix button on host-core: the library's own corrections, made in
+       * the image. A sensor the device cannot have is turned off (one it does
+       * not list at all has its bit cleared); of two sensors that cannot be on
+       * together, the one the library lists first is kept (it turns the other
+       * off when turned on); a rail an enabled sensor needs is turned on, as
+       * the library's enable rule would; a wide-range accel
+       * in a low-power mode too slow for the sampling rate goes to high
+       * performance; and a sensor rate still too slow is derived again from
+       * the sampling rate. Nothing is turned on.
+       */
+      function fixWithLibrary() {
+        const notes = [];
+        try {
+          clearUnlistedSensorBits(notes);
+          hcEdit((c) => {
+            const on = () => c.sensors.filter((s) => c.sensorEnabled(s));
+            for (const s of on()) {
+              const why = c.sensorUnavailable(s);
+              if (!why) continue;
+              notes.push(`${s} turned off: ${why}`, ...c.setSensorEnabled(s, false));
+            }
+            for (const s of on()) {
+              if (!c.sensorEnabled(s)) continue;
+              const t = hcEditor.scratch(c.bytes);
+              let lost = [];
+              try {
+                const was = new Set(c.sensors.filter((x) => t.sensorEnabled(x)));
+                t.setSensorEnabled(s, true);
+                lost = [...was].filter((x) => x !== s && !t.sensorEnabled(x));
+              } finally {
+                t.close();
+              }
+              for (const x of lost) {
+                if (!c.sensorEnabled(x)) continue;
+                notes.push(
+                  `${x} turned off: it cannot be on with ${s}`,
+                  ...c.setSensorEnabled(x, false),
+                );
+              }
+            }
+            /* A rail or setting an enabled sensor needs and the image has
+               off (the expansion power for GSR): what the library's own
+               enable rule turns on, found by turning the sensor off and on
+               in a scratch copy, and set alone here. Re-enabling it in the
+               image would also rewrite its defaults. */
+            for (const s of on()) {
+              const t = hcEditor.scratch(c.bytes);
+              let said = [];
+              try {
+                t.setSensorEnabled(s, false);
+                said = t.setSensorEnabled(s, true);
+              } catch {
+                said = [];
+              } finally {
+                t.close();
+              }
+              for (const n of said) {
+                const m = /^(\w+) turned on: \w+ needs it$/.exec(n);
+                if (!m || !c.settings.some((x) => x.key === m[1])) continue;
+                if (c.get(m[1]) !== 0) continue;
+                c.set(m[1], 1);
+                notes.push(n);
+              }
+            }
+            if (wrLowPowerProblem(c)) {
+              c.set("wr_accel_low_power", 0);
+              notes.push("wide-range accel switched to high performance");
+            }
+            if (problemsOf(c).rates.length) {
+              c.setSamplingRate(c.samplingRate);
+              notes.push("sensor rates derived again from the sampling rate");
+            }
+          });
+        } catch (e) {
+          log.warn(`sensor rule fix: ${pageWords(e.message)}`);
+          showToast(pageWords(e.message), "warn");
+        }
+        for (const n of notes) log.log(`sensor rule fix: ${pageWords(n)}`);
+        pendingRuleNote = libraryNote("Fixed:", notes);
+        lastSensorRuleWarning = "";
+        afterImageEdit();
+      }
+
+      // =====================================================================
       // The configuration form
       // =====================================================================
 
@@ -4731,20 +5539,33 @@
         form?.destroy();
         context = ctx;
         layout = sdk.resolveInfoMemLayout(ctx);
-        fields = sdk.infoMemFieldsFor(generation, layout);
+        const sdkFields = sdk.infoMemFieldsFor(generation, layout, {
+          pressureSensor: pressureSensorKind(),
+        });
+        hcEditor?.close();
+        hcEditor = createHostCoreEditor(sdkFields);
+        pageWordsTable = null;
+        if (hcEditor) {
+          fields = hostCoreFieldsFor(sdkFields, hcEditor, hcEditorImage());
+          fieldCodec = hostCoreCodec(sdk, hcEditor);
+        } else {
+          fields = sdkFields;
+          fieldCodec = {
+            resolveFieldIndex: sdk.resolveFieldIndex,
+            readInfoMemFieldValue: sdk.readInfoMemFieldValue,
+            writeInfoMemFieldValue: sdk.writeInfoMemFieldValue,
+          };
+        }
         log.log(
-          `configuration schema: ${fields.length} fields for ${generation}`,
+          `configuration schema: ${fields.length} fields for ${generation}` +
+            (hcEditor ? ", edited through shimmer-host-core" : ""),
         );
 
         form = createConfigForm($("configForm"), {
           fields,
           groups: sdk.SHIMMER3_INFOMEM_FIELD_GROUPS,
           layout,
-          codec: {
-            resolveFieldIndex: sdk.resolveFieldIndex,
-            readInfoMemFieldValue: sdk.readInfoMemFieldValue,
-            writeInfoMemFieldValue: sdk.writeInfoMemFieldValue,
-          },
+          codec: fieldCodec,
           /* The Calibration group's six 21-byte blocks render as the same
                    offset / sensitivity / alignment grids the Calibration tab uses,
                    with the range this image is configured for shown beside them,
@@ -4765,8 +5586,18 @@
             log.log(`configuration edit: ${key}`);
             /* Setting the packet rate re-derives the sensors' own rates, which
                      is what `setShimmerAndSensorsSamplingRate` does in the driver
-                     (`ShimmerDevice.java:3399`) and what this page used to skip. */
-            if (key === "samplingRate") {
+                     (`ShimmerDevice.java:3399`) and what this page used to skip.
+                     On host-core the library's setSamplingRate has done it, and
+                     any edit may have moved other fields, so the form re-reads. */
+            if (hcEditor) {
+              form.refresh();
+              logLibraryDerived(
+                key === "samplingRate"
+                  ? `sampling rate ${samplingRateText()} Hz`
+                  : `${fields.find((f) => f.key === key)?.label ?? key} changed`,
+                [key],
+              );
+            } else if (key === "samplingRate") {
               deriveImuRate();
               deriveWrAccel();
             }
@@ -4774,6 +5605,10 @@
           },
           onDirtyChange: () => updateDirtyPill(),
         });
+        for (const f of fields) {
+          if (f.hcMissing) form.setFieldSupport(f.key, false, f.hcMissing);
+        }
+        if (hcEditor) syncPressureOptions();
 
         injectOwnControls();
         syncRateCoverage();
@@ -4858,6 +5693,7 @@
 
       /** Called after anything changes the working image. */
       function afterImageEdit() {
+        syncHostCoreOptions();
         syncEventChannel();
         syncAudio();
         syncSensorGrid();
@@ -4868,6 +5704,7 @@
         syncSensorRules();
         renderHex();
         regate();
+        hcSettled = hcEditor && form ? form.getImage().slice() : null;
       }
 
       /**
@@ -4888,6 +5725,12 @@
         const ube = fieldValue("buttonStart") === 1;
         // Single touch is left out: LogAndStream is built without it, and clears it
         const d = sdk.describeButtonLogMode(image[at], ube);
+        /* On host-core, what the button and the dock do is the library's
+                 reading of the byte (buttonLogModeBehaviour), the same flags. */
+        if (hcEditor) {
+          Object.assign(d, hcView().buttonLogModeBehaviour ?? {});
+          d.ttlInput = fieldValue("ttlInput") === 1;
+        }
         evtPanel.setConfig(image[at]);
         syncButtonControls(image[at]);
         if (!node) return;
@@ -5019,7 +5862,10 @@
         const at = layout?.idxAudioMode;
         if (at === undefined || !form) return true;
         const mode = sdk.audioModeOf(form.getImage()[at]);
-        if (!sdk.audioModeRecordsSpeech(mode)) return true;
+        const speech = hcEditor
+          ? hostCore.api.audioModeRecordsSpeech(hostCore.lib, mode)
+          : sdk.audioModeRecordsSpeech(mode);
+        if (!speech) return true;
         if (deviceImage && sdk.audioModeOf(deviceImage[at]) === mode)
           return true;
         return window.confirm(
@@ -5039,11 +5885,27 @@
        * button's edges or the TTL input (SR48-6-0) has those boxes disabled.
        */
       function syncButtonControls(raw) {
-        const parts = sdk.splitButtonMode(raw);
-        const board = sdk.eventChannelBoardSupport(
+        let parts = sdk.splitButtonMode(raw);
+        let board = sdk.eventChannelBoardSupport(
           context?.hardwareVersion ?? 10,
           srBoard,
         );
+        let canRecordWith = (v) => sdk.canRecordPressesWith(v);
+        /* On host-core: the board's inputs, the two parts and the choices
+                 that go with press recording are the library's. */
+        if (hcEditor) {
+          const api = hostCore.api;
+          const lib = hostCore.lib;
+          const split = api.splitButtonMode(lib, raw);
+          parts = { ...parts, recordsPresses: split.recordsPresses, logging: pageLogging(split.logging) };
+          const support = hcView().boardSupport;
+          board = {
+            ...board,
+            recordsButtonEdges: support.recordsPresses,
+            ttlInputSupported: support.ttlInput,
+          };
+          canRecordWith = (v) => api.canRecordPressesWith(lib, hcLogging(v));
+        }
         const press = $("markerButton");
         const ttl = $("markerTtl");
         if (press) {
@@ -5065,7 +5927,7 @@
           select.value = parts.logging;
           for (const option of select.options) {
             option.disabled =
-              parts.recordsPresses && !sdk.canRecordPressesWith(option.value);
+              parts.recordsPresses && !canRecordWith(option.value);
           }
           $("buttonLoggingNote").textContent = parts.recordsPresses
             ? "With Button presses recorded, a single press cannot start or stop logging, so a marker can never stop a recording; and As before has no setting that records. Untick Button presses to choose them."
@@ -5147,6 +6009,10 @@
       function syncSensorRules() {
         const host = $("sensorRulesNote");
         if (!host) return;
+        if (hcEditor && form) {
+          syncSensorRulesLibrary(host);
+          return;
+        }
         if (!HAS_SENSOR_RULES || !form) {
           host.replaceChildren();
           host.hidden = true;
@@ -5207,6 +6073,50 @@
       }
 
       /**
+       * The rules banner on host-core: what the library says the image
+       * breaks, other than a rate (the rate note says those), with a Fix that
+       * makes the library's corrections (`fixWithLibrary`). A change just made
+       * is explained by the library's notes, as on the web SDK.
+       */
+      function syncSensorRulesLibrary(host) {
+        const rules = libraryProblems().rules.map(pageWords);
+        if (rules.length) {
+          const lines = pendingRuleNote
+            ? [
+                pendingRuleNote.lead,
+                ...pendingRuleNote.changes.map((c) => c.reason),
+                "Still to fix:",
+                ...rules,
+              ]
+            : rules;
+          renderRuleBanner(host, "warn", {
+            lines,
+            footer:
+              "Fix makes shimmer-host-core's corrections in the form; press Apply to write it to the sensor.",
+            fix: fixWithLibrary,
+          });
+          const signature = rules.join("|");
+          if (signature !== lastSensorRuleWarning) {
+            lastSensorRuleWarning = signature;
+            for (const r of rules) log.warn(`sensor rule: ${r}`);
+          }
+        } else if (pendingRuleNote) {
+          renderRuleBanner(host, "info", {
+            lines: [
+              pendingRuleNote.lead,
+              ...pendingRuleNote.changes.map((c) => c.reason),
+            ],
+          });
+          lastSensorRuleWarning = "";
+        } else {
+          host.replaceChildren();
+          host.hidden = true;
+          lastSensorRuleWarning = "";
+        }
+        pendingRuleNote = null;
+      }
+
+      /**
        * Build the banner's contents.
        *
        * `banner()` above only sets text, and this one needs a list and
@@ -5247,6 +6157,8 @@
        * is refused.
        */
       function paintSensorGating(state) {
+        // On host-core the grid is greyed by the library (syncSensorGridLibrary).
+        if (hcEditor) return;
         for (const box of document.querySelectorAll("[data-sensor-key]")) {
           const key = box.dataset.sensorKey;
           let availability = null;
@@ -5281,6 +6193,7 @@
         deriveImuRate({
           enableChanged:
             imuEnabled(check.derivations.enabledSensors) !== imuEnabled(before),
+          before,
         });
         deriveWrAccel({
           enableChanged:
@@ -5309,6 +6222,13 @@
       function syncRateCoverage() {
         const host = $("rateCoverageNote");
         if (!host || !form) return;
+        if (hcEditor) {
+          /* On host-core the library says which sensor rates are too slow
+                   for the sampling rate (its problems that a low enough rate
+                   clears). */
+          showRateProblems(host, libraryProblems().rates.map(pageWords));
+          return;
+        }
         let verdict = null;
         try {
           verdict = sdk.checkImuRateCoversPacketRate({
@@ -5321,9 +6241,14 @@
                    is right: this warns about a specific pair, and cannot warn about
                    fields that do not exist. */
         }
-        const problems = [verdict?.problem, wrAccelCoverage()?.problem].filter(
-          Boolean,
+        showRateProblems(
+          host,
+          [verdict?.problem, wrAccelCoverage()?.problem].filter(Boolean),
         );
+      }
+
+      /** The rate note's lines, each logged once per distinct set. */
+      function showRateProblems(host, problems) {
         const problem = problems.join("\n");
         host.replaceChildren(...problems.map((p) => el("div", {}, p)));
         host.hidden = !problem;
@@ -5374,7 +6299,7 @@
        * @returns {boolean} false when the user declined, so nothing is written
        */
       function guardWrAccelLowPower(what) {
-        const verdict = wrAccelCoverage();
+        const verdict = hcEditor ? wrAccelCoverageLibrary() : wrAccelCoverage();
         if (!verdict?.lowPowerTooSlow) return true;
         const fix = window.confirm(
           `${verdict.problem}\n\n` +
@@ -5391,10 +6316,52 @@
         log.log(
           "wide-range accel: low-power mode above 200 Hz switched to high performance before the write",
         );
-        // The enabled default is the fix: the sensor is on, or there would be no verdict.
-        deriveWrAccel({ enableChanged: true });
+        if (hcEditor) {
+          /* High performance, and the rate derived again for it, by the
+                   library's rules. */
+          hcSettled = form.getImage().slice();
+          hcEdit((c) => {
+            c.set("wr_accel_low_power", 0);
+            c.setSamplingRate(c.samplingRate);
+          });
+          logLibraryDerived(
+            `wide-range accel enabled at ${samplingRateText()} Hz`,
+          );
+        } else {
+          // The enabled default is the fix: the sensor is on, or there would be no verdict.
+          deriveWrAccel({ enableChanged: true });
+        }
         afterImageEdit();
         return true;
+      }
+
+      /**
+       * The wide-range accel against the sampling rate, by the library: too
+       * slow while in a low-power mode, which no rate of its own can mend.
+       */
+      function wrAccelCoverageLibrary() {
+        const problem = wrLowPowerProblem(hcView());
+        return problem
+          ? { lowPowerTooSlow: true, problem: pageWords(problem) }
+          : null;
+      }
+
+      /**
+       * The library's problem with a wide-range accel left in a low-power
+       * mode below the sampling rate, or null. Read from its problems, not its
+       * rate row: the row gives the rate code's own figure (800 Hz for code 8),
+       * where a low-power mode delivers at most 200 Hz.
+       */
+      function wrLowPowerProblem(c) {
+        /* Not by "wr_accel_low_power" either: the library's problem reads the
+           high-performance bit (bit 0), and an image from the device can have
+           both bits clear, low power with the setting reading 0. Setting it
+           to 0 writes high performance either way. */
+        return (
+          problemsOf(c).rates.find(
+            (p) => /wide-range/i.test(p) && /low-power/i.test(p),
+          ) ?? null
+        );
       }
 
       /** Before an image write: remember byte 233 if it asks for the sound level. */
@@ -5450,6 +6417,8 @@
           configuredName = parsed.deviceName ?? "";
           setIdentity({ idName: deviceNameLabel() });
         }
+        // A new reading: the library's edits start again from the device's.
+        hcEditor?.reset();
         form.setImage(bytes);
         form.captureBaseline();
         applyIdentityPlaceholders();
@@ -5498,8 +6467,12 @@
         const image = form.getImage();
         const out = [];
         for (const field of fields) {
-          const to = sdk.readInfoMemFieldValue(image, field, layout);
-          const from = sdk.readInfoMemFieldValue(deviceImage, field, layout);
+          const to = fieldCodec.readInfoMemFieldValue(image, field, layout);
+          const from = fieldCodec.readInfoMemFieldValue(
+            deviceImage,
+            field,
+            layout,
+          );
           if (!sameFieldValue(to, from)) out.push({ field, from, to });
         }
         return out;
@@ -5528,19 +6501,40 @@
           streaming,
           recording: sdLogging,
           /* New register banks go to the chips again after the image, so the
-                   client reads them back and calibrates the stream at their gain. */
-          exgModeChanged: exgBanksChanged(),
+                   client reads them back and calibrates the stream at their gain.
+                   Not to a board the library says has no ExG: its rules fill
+                   blank banks with the Java driver's defaults on a sensor
+                   toggle, and those go in the image alone. */
+          exgModeChanged:
+            exgBanksChanged() && (!hcEditor || hcView().exgModes.length > 0),
           sensorsChanged: sensorsChanged(),
           samplingRateChanged: dirtyConfigKeys.includes("samplingRateHz"),
         });
       }
 
       /** The confirm text: every change, in the sensor's own vocabulary. */
+      /**
+       * A field's value in words, as the image it was read from has it. On
+       * host-core a rate's options follow the image (the wide-range accel's
+       * follow its low-power mode), so the old value is named by the device's
+       * image and the new one by the form's.
+       */
+      function displayValueIn(field, value, image) {
+        if (!hcEditor || !field.hcKey || !field.options || !image)
+          return displayValue(field, value);
+        const s = hcView(image).settings.find((x) => x.key === field.hcKey);
+        if (!s?.options?.length) return displayValue(field, value);
+        return displayValue(
+          { ...field, options: mergeOptions(field.pageOptions, s.options) },
+          value,
+        );
+      }
+
       function describeChanges() {
         const lines = changedFields().map(
           (c) =>
-            `  • ${c.field.label}: ${displayValue(c.field, c.from)} → ` +
-            `${displayValue(c.field, c.to)}`,
+            `  • ${c.field.label}: ${displayValueIn(c.field, c.from, deviceImage)} → ` +
+            `${displayValueIn(c.field, c.to, form.getImage())}`,
         );
         if (sensorsChanged()) {
           lines.push(
@@ -5668,9 +6662,11 @@
        * what was written.
        */
       async function applyConfiguration() {
-        conformEventChannel();
-        conformAudio();
-        conformTcxo();
+        if (!conformWithLibrary()) {
+          conformEventChannel();
+          conformAudio();
+          conformTcxo();
+        }
         let plan = currentPlan();
         if (plan.blocked) {
           showToast(plan.blocked, "warn");
@@ -5855,7 +6851,7 @@
       function storedValueFor(configKey) {
         const field = fields.find((f) => f.configKey === configKey);
         if (!field) return NaN;
-        return sdk.readInfoMemFieldValue(form.getImage(), field, layout);
+        return fieldCodec.readInfoMemFieldValue(form.getImage(), field, layout);
       }
 
       function noteInquiry(info) {
@@ -7796,6 +8792,7 @@
             () => client.readPressureCalibration(),
           );
           if (pressure) {
+            syncPressureOptions();
             log.log(
               `pressure sensor ${pressure.sensor}: ${
                 pressure.calibrated

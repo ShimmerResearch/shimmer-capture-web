@@ -29,16 +29,17 @@
  * `SHIMMER3_GATT`) and its names (`isShimmer`).
  */
 export { LogAndStreamProtocol } from "./logandstream/protocol.js";
-export { Configuration, audioModeRecordsSpeech, buttonLoggingOptions, canRecordPressesWith, joinButtonMode, splitButtonMode, withPressRecording, } from "./logandstream/configuration.js";
+export { Configuration, audioModeRecordsSpeech, buttonLoggingOptions, canRecordPressesWith, joinButtonMode, soundLevelSupportedByReadback, splitButtonMode, withPressRecording, } from "./logandstream/configuration.js";
+export { Imu, calibrationDefaults, calibrationDumpBytes, calibrationRecord, defaultCalibration, parseCalibrationDump, parseCalibrationRecord, } from "./logandstream/calibrationCodecs.js";
 export { DockProtocol, EXPANSION_BOARD_MEMORY_SIZE, NAME_RECORD_OFFSET, NAME_RECORD_SIZE } from "./logandstream/dock.js";
 export { DockSession } from "./logandstream/dockSession.js";
 export { srBoards } from "./logandstream/expansionBoard.js";
-export { ShimmerSession, } from "./logandstream/session.js";
+export { SdListingError, ShimmerSession, } from "./logandstream/session.js";
 export { ReconnectingSession, } from "./logandstream/reconnectingSession.js";
 export { planStreamResume } from "./logandstream/streamResume.js";
 export { SdDataFile, SdDataFileError } from "./logandstream/sdDataFile.js";
 export { SdSession, chooseSessionFiles } from "./logandstream/sdSession.js";
 export { sdCompanionKinds } from "./logandstream/sdCompanions.js";
 export { SHIMMER3R_GATT, SHIMMER3_GATT, SHIMMER_NAME_PREFIXES, isShimmer, matchesShimmerName, shownShimmerName, } from "./logandstream/gatt.js";
-export { AudioStatus, AudioSupport, ButtonLogging, ButtonMode, CalibrationSource, DataRate, DeviceStatus, DockOutcome, DockRequest, DockResult, EventChannelStatus, EventRecord, EventStreamResult, FactoryTestResult, Format, NameField, NamesResult, SdCommand, SdResult, TimelineSource, } from "./logandstream/types.js";
+export { AudioStatus, AudioSupport, ButtonLogging, ButtonMode, CalibrationSource, DataRate, DeviceStatus, DockOutcome, DockRequest, DockResult, EventChannelStatus, EventRecord, EventStreamResult, FactoryTestResult, Format, NameField, NamePlatform, NamesResult, SdCommand, SdResult, TimelineSource, } from "./logandstream/types.js";
 //# sourceMappingURL=logandstream.js.map
