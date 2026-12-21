@@ -161,11 +161,12 @@ const EXG_BLOCK_EXTRA_FIELDS = -1;
 
 /* On host-core the tab edits through the library's Configuration (DEV-1797),
    so where the library's rules are not the web SDK's, a check holds the page
-   to the library's. `CORE` marks those places. The library also has three
-   settings the web SDK's schema lacks (the RTC and SD error LEDs and Stop
-   Logging On Low Battery), which the tab shows on that engine as fields. */
+   to the library's. `CORE` marks those places. */
 const CORE = ENGINE === "core";
-const HC_EXTRA_FIELDS = CORE ? 3 : 0;
+/* Three settings the web SDK's schema lacked until 0.5.47 (the RTC and SD
+   error LEDs and Stop Logging On Low Battery). The tab showed them on
+   host-core only; since 0.5.47 both engines show them, once each. */
+const HC_EXTRA_FIELDS = 3;
 /** A hex-view cell's byte number, from its title ("byte 6 (0x6)"). */
 const byteNo = (title) => Number(String(title).split(" ")[1]);
 /** Bytes in [from, to]. */
@@ -7349,7 +7350,12 @@ check("connect for the sensor-rule pass", (await evaluate(CONNECT)) === "connect
    internal ADC A2 or A3 (the Java driver's list of the channels it carries),
    so on host-core the pair is internal ADC A1 and PPG, which reads it. Each
    step is the same either way: tick A, tick B (which turns A off and the rail
-   on), tick A (which turns B off), untick A (which turns the rail off). */
+   on), tick A (which turns B off), untick A (which turns the rail off).
+   Since web SDK 0.5.47 its rules, like host-core's, refuse internal ADC A3 on
+   this board, so on that engine A3 is ticked as an image read off a sensor
+   could have it, to show the firmware's shared-input rule still applies. The
+   "on its own" check uses internal ADC A1, which this board carries on both. */
+const ALONE = '[data-sensor-key="SENSOR_INT_A1"]';
 const PAIR = CORE
   ? { a: '[data-sensor-key="SENSOR_INT_A1"]', aName: "Internal ADC A1",
       b: '[data-sensor-key="hc:ppg"]', bName: "PPG" }
@@ -7370,6 +7376,10 @@ const toggles = await evaluate(`${RULES}
     el.dispatchEvent(new Event('change', { bubbles: true }));
     await new Promise(r => setTimeout(r, 120));
   };
+  const lone = document.querySelector(${JSON.stringify(ALONE)});
+  await set(lone, true);
+  const alone = { banner: banner(), expPower: expPower() };
+  await set(lone, false);
   await set(A(), true);
   const first = { banner: banner(), expPower: expPower(), moved: moved() };
   await set(Bx(), true);
@@ -7382,12 +7392,12 @@ const toggles = await evaluate(`${RULES}
     moved: moved(), banner: banner() };
   await set(A(), false);
   const fourth = { expPower: expPower(), moved: moved() };
-  return { first, second, third, fourth };
+  return { alone, first, second, third, fourth };
 `);
 check(
   "an internal ADC channel on its own breaks no rule",
-  toggles.first.banner.hidden && toggles.first.expPower === "0",
-  `banner hidden=${toggles.first.banner.hidden}, expPower=${toggles.first.expPower}`,
+  toggles.alone.banner.hidden && toggles.alone.expPower === "0",
+  `banner hidden=${toggles.alone.banner.hidden}, expPower=${toggles.alone.expPower}`,
 );
 check(
   `enabling ${PAIR.bName} unticks the ADC channel it shares an input with`,
@@ -8600,8 +8610,8 @@ check(
       "Start Logging On Button Press|Single-Touch Start" &&
     evtNone.duration.join("|") ===
       "Estimated Experiment Length (seconds)|Maximum Experiment Length, auto-stop (minutes)" +
-        /* host-core's own setting, which both firmwares honour (DEV-1797). */
-        (CORE ? "|Stop Logging On Low Battery" : "") &&
+        /* Both firmwares honour it; both engines show it since web SDK 0.5.47. */
+        "|Stop Logging On Low Battery" &&
     !evtNone.tcxo &&
     !evtNone.tile &&
     !evtNone.select,
@@ -11032,10 +11042,14 @@ if (CORE) {
       return f ? (f.closest('[data-subgroup-id]')?.dataset.subgroupId
         ?? f.closest('[data-group-body]')?.dataset.groupBody ?? '?') : null;
     };
-    const keys = ['hc.rtcErrorLeds', 'hc.sdErrorLeds', 'hc.lowPowerAutostop'];
+    /* The web SDK form's fields since 0.5.47, edited through the library.
+       The tab's own copies (hc.*) must not appear as well. */
+    const keys = ['showErrorLedsRtc', 'showErrorLedsSd', 'lowBatteryAutoStop'];
     const placed = Object.fromEntries(keys.map(k => [k, where(k)]));
+    const copies = ['hc.rtcErrorLeds', 'hc.sdErrorLeds', 'hc.lowPowerAutostop']
+      .filter(k => document.querySelector('.field[data-field-key="' + k + '"]'));
     const before = imageNow();
-    const ctl = document.querySelector('.field[data-field-key="hc.lowPowerAutostop"] select, .field[data-field-key="hc.lowPowerAutostop"] input');
+    const ctl = document.querySelector('.field[data-field-key="lowBatteryAutoStop"] select, .field[data-field-key="lowBatteryAutoStop"] input');
     const was = ctl.type === 'checkbox' ? (ctl.checked ? 1 : 0) : Number(ctl.value);
     if (ctl.type === 'checkbox') ctl.checked = !was; else ctl.value = String(was ? 0 : 1);
     ctl.dispatchEvent(new Event('change', { bubbles: true }));
@@ -11045,7 +11059,7 @@ if (CORE) {
     const diff = (a, b) => [...a].map((v, i) => v === b[i] ? null : i).filter(i => i !== null);
     const ppg = document.querySelector('[data-sensor-key="hc:ppg"]');
     const hpm = document.querySelector('.field[data-field-key="wrAccelHrm.lis2dw12"] select, .field[data-field-key="wrAccelHrm.lis2dw12"] input');
-    return { placed, moved: diff(before, after), refMoved: diff(before, ref.slice(0, after.length)),
+    return { placed, copies, moved: diff(before, after), refMoved: diff(before, ref.slice(0, after.length)),
       same: diff(after, ref.slice(0, after.length)).length === 0,
       ppg: ppg ? { card: ppg.closest('.sensor-group, [data-group]')?.querySelector('h3, h4')?.textContent ?? '',
         label: ppg.closest('label')?.textContent.trim() } : null,
@@ -11053,13 +11067,14 @@ if (CORE) {
         title: [...(hpm.closest('.field')?.querySelectorAll('.field-hint') ?? [])].map(h => h.textContent.trim()).pop() ?? '' } : null };
   `);
   check(
-    "the library's three settings the web SDK has no field for are in SD Logging, and edit the bytes the library edits",
-    hcOwn.placed["hc.rtcErrorLeds"] !== null &&
-      hcOwn.placed["hc.sdErrorLeds"] !== null &&
-      hcOwn.placed["hc.lowPowerAutostop"] === "sdLogging.duration" &&
+    "the error-LED and low-battery settings are in SD Logging once each, and edit the bytes the library edits",
+    hcOwn.placed.showErrorLedsRtc !== null &&
+      hcOwn.placed.showErrorLedsSd !== null &&
+      hcOwn.placed.lowBatteryAutoStop === "sdLogging.duration" &&
+      hcOwn.copies.length === 0 &&
       hcOwn.moved.length > 0 &&
       hcOwn.same,
-    `${JSON.stringify(hcOwn.placed)} | moved ${hcOwn.moved.join(",")}, library ${hcOwn.refMoved.join(",")}`,
+    `${JSON.stringify(hcOwn.placed)} | copies ${hcOwn.copies.join(",") || "none"} | moved ${hcOwn.moved.join(",")}, library ${hcOwn.refMoved.join(",")}`,
   );
   check(
     "PPG, which only the library offers, has a box of its own in the sensor grid",

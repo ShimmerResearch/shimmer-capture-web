@@ -52,6 +52,11 @@ export const SETTING_FOR_FIELD = Object.freeze({
   configTime: "configuration_time",
   trialId: "trial_id",
   numShimmers: "number_of_shimmers",
+  /* In the web SDK's form since 0.5.47 (DEV-1799); before that the tab added
+     them on this engine from HOST_CORE_ONLY_SETTINGS. */
+  showErrorLedsRtc: "rtc_error_leds",
+  showErrorLedsSd: "sd_error_leds",
+  lowBatteryAutoStop: "low_power_autostop",
 });
 
 /** The sensor a setting belongs to, for the reason a board without it hides
@@ -138,9 +143,13 @@ export const HOST_CORE_ONLY_SENSORS = Object.freeze({
 });
 
 /**
- * Settings only the library offers (DEV-1797 comment 71040, item 8): both
+ * Settings only the library offered (DEV-1797 comment 71040, item 8): both
  * firmwares honour all three. Placed with the page's groups and given its
  * wording; their bytes are found from the library itself (`locate`).
+ *
+ * The web SDK's form has all three since 0.5.47, and `SETTING_FOR_FIELD` maps
+ * them, so each is added only where the vendored SDK's form has no field for
+ * its setting: never twice.
  */
 export const HOST_CORE_ONLY_SETTINGS = Object.freeze([
   {
@@ -554,7 +563,8 @@ export function locate(editor, image, hcKey) {
  *   (`NOT_ON_HOST_CORE` says why), except High-Performance Mode, which the
  *   library folds into Low-Power Mode and is shown read-only.
  * - The library's settings the page has no field for are added, in the
- *   page's groups (`HOST_CORE_ONLY_SETTINGS`).
+ *   page's groups (`HOST_CORE_ONLY_SETTINGS`), unless a web SDK field
+ *   already maps to that setting.
  *
  * @param {readonly object[]} sdkFields `infoMemFieldsFor(...)`
  * @param {object} editor `createHostCoreConfigEditor`
@@ -597,7 +607,9 @@ export function hostCoreFieldsFor(sdkFields, editor, image) {
     }
     out.push(field);
   }
+  const mapped = new Set(out.map((f) => f.hcKey).filter(Boolean));
   for (const extra of HOST_CORE_ONLY_SETTINGS) {
+    if (mapped.has(extra.hcKey)) continue;
     const s = settings.get(extra.hcKey);
     if (!s) continue;
     const at = locate(editor, image, extra.hcKey);
