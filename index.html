@@ -4528,13 +4528,20 @@
       /**
        * Write both banks into the working image. Through `form.refresh()`, as
        * `writeDerivedExpPower` does, so the raw bank fields redraw and show as
-       * changed without a synthetic edit event.
+       * changed without a synthetic edit event. On host-core, through the
+       * library's setExgRegisters, so the edit keeps the device's calibrations
+       * and the button mode it was read in, which a configuration made again
+       * from the bytes would lose (C ABI 47).
        */
       function exgBanksToImage(banks) {
         const image = form?.getImage();
         if (!image || !layout) return;
-        image.set(banks.exg1, layout.idxExg1);
-        image.set(banks.exg2, layout.idxExg2);
+        if (hcEditor) {
+          hcEditor.setExgBanks(image, banks);
+        } else {
+          image.set(banks.exg1, layout.idxExg1);
+          image.set(banks.exg2, layout.idxExg2);
+        }
         form.refresh();
       }
 

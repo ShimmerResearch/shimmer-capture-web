@@ -29,6 +29,23 @@ export function startAutoReconnect(lib, options) {
     const startedMs = clock.now();
     const reconnector = new Reconnector(lib, startedMs, options.policy ?? {});
     const errors = new Map();
+    /** Why each try given up on was, for the call that hands it back if it connects late. */
+    const abandonedFor = new Map();
+    /** The host's handlers run inside a step of the reconnect: one that throws, or returns a promise
+     * that rejects, must not end the step part-way, which would leave the reconnect neither trying
+     * again nor ended. */
+    const quietly = (handler, info) => {
+        if (!handler)
+            return;
+        try {
+            const r = handler(info);
+            if (r && typeof r.catch === "function")
+                r.catch(() => undefined);
+        }
+        catch {
+            /* the host's; the reconnect goes on */
+        }
+    };
     let attempts = 0;
     let lastError;
     let timer = null;
@@ -66,7 +83,7 @@ export function startAutoReconnect(lib, options) {
                     if (!ended)
                         act(reconnector.attemptSucceeded(attempt, clock.now()));
                     else
-                        options.abandon?.({ attempt, reason: "cancelled", late: true });
+                        quietly(options.abandon, { attempt, reason: abandonedFor.get(attempt) ?? "cancelled", late: true });
                 }, (error) => {
                     errors.set(attempt, error);
                     if (!ended)
@@ -74,16 +91,17 @@ export function startAutoReconnect(lib, options) {
                 });
             }
             else if (a.kind === "abandon") {
-                options.abandon?.({ attempt: a.attempt, reason: a.reason, late: false });
+                abandonedFor.set(a.attempt, a.reason);
+                quietly(options.abandon, { attempt: a.attempt, reason: a.reason, late: false });
             }
             else if (a.kind === "failed") {
                 const error = a.timedOut ? null : (errors.get(a.attempt) ?? null);
                 if (!a.timedOut)
                     lastError = error;
-                options.onAttemptFailed?.({ attempt: a.attempt, error, timedOut: a.timedOut, nextDelayMs: a.nextDelayMs });
+                quietly(options.onAttemptFailed, { attempt: a.attempt, error, timedOut: a.timedOut, nextDelayMs: a.nextDelayMs });
             }
             else if (a.kind === "closeLate") {
-                options.abandon?.({ attempt: a.attempt, reason: "timeout", late: true });
+                quietly(options.abandon, { attempt: a.attempt, reason: abandonedFor.get(a.attempt) ?? "timeout", late: true });
             }
             else {
                 ended = true;

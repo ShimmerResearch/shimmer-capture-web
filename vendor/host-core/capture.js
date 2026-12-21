@@ -80,7 +80,13 @@ export class StreamFigures {
     periodMs;
     lastDeviceMs = NaN;
     rate;
-    constructor(channels, rateHz, nowMs) {
+    windowMs;
+    packetBytes;
+    /** The window: each sample's arrival time and its time on the device's clock, oldest first from
+     * `head`, with at least the last two kept to tell a stall by. */
+    arrivals = [];
+    head = 0;
+    constructor(channels, rateHz, nowMs, options = {}) {
         const find = (name) => channels.findIndex((c) => c.name === name && c.format === Format.CALIBRATED);
         const unixAt = find("System_Timestamp_Plot");
         this.deviceAt = find("Timestamp");
@@ -90,6 +96,8 @@ export class StreamFigures {
         this.periodMs = 1000 / rateHz;
         this.startedMs = nowMs;
         this.rate = { at: nowMs, samples: 0, hz: NaN };
+        this.windowMs = options.windowMs ?? 2000;
+        this.packetBytes = options.packetBytes ?? 0;
     }
     /** Each sample, one value per channel, as it arrives. */
     sample(values, nowMs) {
@@ -108,6 +116,62 @@ export class StreamFigures {
             }
             this.lastDeviceMs = t;
         }
+        this.arrivals.push({ t: nowMs, dev: this.deviceAt >= 0 ? values[this.deviceAt] : NaN });
+        this.prune(nowMs);
+    }
+    /** Drops the arrivals that fell out of the window, keeping the last two. */
+    prune(nowMs) {
+        const cutoff = nowMs - this.windowMs;
+        const a = this.arrivals;
+        while (a.length - this.head > 2 && a[this.head].t < cutoff)
+            this.head++;
+        if (this.head > 1024 && this.head * 2 > a.length) {
+            this.arrivals = a.slice(this.head);
+            this.head = 0;
+        }
+    }
+    /** No packet for longer than the window, or than three of the window's intervals. */
+    stalled(nowMs) {
+        const n = this.arrivals.length - this.head;
+        if (n === 0)
+            return true;
+        const first = this.arrivals[this.head].t;
+        const newest = this.arrivals[this.arrivals.length - 1].t;
+        const interval = n >= 2 ? (newest - first) / (n - 1) : this.windowMs;
+        return nowMs - newest > Math.max(this.windowMs, 3 * interval);
+    }
+    /** The sampling rate over the window, in Hz, measured on the device's clock: the samples over the
+     * span of their own timestamps, so a link that delivers packets in bursts neither raises nor
+     * lowers it, as `rateHz`'s count of arrivals does. 0 once the stream has stalled, or with no
+     * device timestamps. */
+    deviceRateHz(nowMs) {
+        this.prune(nowMs);
+        if (this.stalled(nowMs))
+            return 0;
+        let first = Infinity;
+        let last = -Infinity;
+        for (let i = this.head; i < this.arrivals.length; i++) {
+            const dev = this.arrivals[i].dev;
+            if (!Number.isFinite(dev))
+                continue;
+            if (dev < first)
+                first = dev;
+            if (dev > last)
+                last = dev;
+        }
+        const n = this.arrivals.length - this.head;
+        const span = last - first;
+        return span > 0 && n > 1 ? ((n - 1) / span) * 1000 : 0;
+    }
+    /** The bytes per second over the window: the packets after its first, over the span of their
+     * arrival times. 0 once the stream has stalled, or with no packet size given. */
+    throughputBps(nowMs) {
+        this.prune(nowMs);
+        const n = this.arrivals.length - this.head;
+        if (n < 2 || this.packetBytes <= 0 || this.stalled(nowMs))
+            return 0;
+        const span = this.arrivals[this.arrivals.length - 1].t - this.arrivals[this.head].t;
+        return span > 0 ? ((n - 1) * this.packetBytes * 1000) / span : 0;
     }
     /** The samples received over the last second, in Hz, measured afresh once a second has passed. */
     rateHz(nowMs) {
@@ -189,8 +253,10 @@ const INERTIAL_NAMES = [
     ...axes("Accel_LN", "LN_ACCEL", 0x00, 0),
     ...axes("Accel_WR", "WR_ACCEL", 0x04, 1),
     // The live page lists a Shimmer3's raw gyro right after the low-noise accel, ahead of the wide-range accel
-    // and the magnetometer (recorded from a Shimmer3 GSR+ over Classic), so its sort position is not 0x0a's.
-    ...axes("Gyro", "GYRO", 0x0a, 2).map(([n, c], k) => [n, { ...c, id: 3.1 + k * 0.01 }]),
+    // and the magnetometer (recorded from a Shimmer3 GSR+ over Classic): the packet's order, which a
+    // Shimmer3's firmware gives as its MCU's ADCs, then the gyro, then the wide-range accel and the
+    // magnetometer. Without the packet's order, its sort position stands in for it.
+    ...axes("Gyro", "GYRO", 0x0a, 2).map(([n, c], k) => [n, { ...c, id: 3.1 + k * 0.01, wire: 0x0a + k }]),
     ...axes("Mag", "MAG", 0x07, 3),
     ...axes("Accel_HighG", "HG_ACCEL", 0x14, 4),
     ...axes("Mag_Alt", "ALT_MAG", 0x17, 5),
@@ -207,7 +273,9 @@ const COMMON_NAMES = [
     ["PPG", scalar("PPG", 0x12)],
     ["Sound_Level", scalar("SOUND_LEVEL", 0x38)],
     ["GSR_Skin_Conductance", { name: "GSR", id: 0x1c, cal: "gsr", rank: 0, noRaw: true }],
-    ["GSR_Skin_Resistance", { name: "GSR_RESISTANCE", id: 0x1c, cal: "gsr", rank: 1, noRaw: true }],
+    // The raw resistance is the counts on the wire (no units), which shimmer-capture-web writes as
+    // GSR_RAW; the raw conductance is in microsiemens, as the Java driver adds it.
+    ["GSR_Skin_Resistance", { name: "GSR_RESISTANCE", id: 0x1c, cal: "gsr", rank: 1, rawName: "GSR" }],
     ["GSR_Range", { name: "GSR_RANGE", id: 0x1c, cal: "gsr", rank: 2, noRaw: true }],
 ];
 // The ADC block's IDs mean different lines on the two platforms; the library names them for the
@@ -232,12 +300,30 @@ const ADC_SHIMMER3R = [
 ];
 /** The library's own channels that shimmer-capture-web has no column for. */
 const LIBRARY_ONLY = /^(Clock 3_LSB|RealTime|Batt_Percentage|Packet_Reception_Rate_(Current|Trial)|System_Timestamp(_Plot(_Zeroed)?)?|Event_Marker|ECGtoHR_FW|ECG_LL-LA_(24|16)BIT)$/;
+/**
+ * The ADC line a derived sensor's channel is on, by the library's name for the line. With a derived
+ * sensor set, the library names an internal ADC line for what is on it, as the Java driver does: a
+ * PPG for its line (`PPG_A13`, `PPG1_A0`, `PPG2_A3`), the resistance amplifier on ID 0x10's. Their
+ * values are the line's own, so shimmer-capture-web's column is the one it names for the ID.
+ * `Skin_Temperature` is not among them: its calibrated value is degrees Celsius, not the line's
+ * millivolts, so it keeps the library's name.
+ */
+function adcLineOf(adcs, name) {
+    const ppg = /^PPG[12]?_(A\d+)$/.exec(name);
+    if (ppg)
+        return `Int_Exp_${ppg[1]}`;
+    if (name === "Resistance_Amp")
+        return adcs.find(([, , id]) => id === 0x10)[0];
+    return name;
+}
 function sdkChannelOf(platform, name) {
     for (const [lib, c] of COMMON_NAMES)
         if (lib === name)
             return c;
-    for (const [lib, sdk, id] of platform === "Shimmer3R" ? ADC_SHIMMER3R : ADC_SHIMMER3)
-        if (lib === name)
+    const adcs = platform === "Shimmer3R" ? ADC_SHIMMER3R : ADC_SHIMMER3;
+    const line = adcLineOf(adcs, name);
+    for (const [lib, sdk, id] of adcs)
+        if (lib === line)
             return scalar(sdk, id);
     if (/^Pressure_BMP\d+$/.test(name))
         return { name: "PRESSURE", id: 0x1b, cal: "pressure", rank: 0 };
@@ -278,24 +364,40 @@ function exgNames(channels) {
 /**
  * The recording's columns as shimmer-capture-web writes them (its recorder over its SDK's frame):
  * `HostTime_ms`, `TIMESTAMP` (the raw ticks), then, in the order the SDK adds them to a frame,
- * `TIMESTAMP_CAL`, `Timestamp_Unix_CAL` where there is one, every channel's `_RAW` in the sensor's
- * channel order (its IDs rise), then every `_CAL`: the single-value channels (battery, ADCs, bridge
- * amplifier, ExG), GSR's three, pressure and temperature, then the inertial groups (low-noise accel,
+ * `TIMESTAMP_CAL`, `Timestamp_Unix_CAL` where there is one, every channel's `_RAW` in the packet's
+ * order, then every `_CAL`: the single-value channels (battery, ADCs, bridge amplifier, ExG) in the
+ * packet's order, GSR's three, pressure and temperature, then the inertial groups (low-noise accel,
  * wide-range accel, gyro, magnetometer, high-g accel, second magnetometer). Names are the SDK's
  * (`LN_ACCEL_X`, `GYRO_X`, `BATTERY`, `EXT_ADC_0`), upper case; units are the library's, which are
  * the SDK's strings. Dropped, because the SDK's frame has no such field: the clock channel, the
  * battery percentage, the packet reception rates, the system timestamps, the event marker, and the
- * library's own ECG heart rate and derived lead (`LIBRARY_ONLY`). GSR has no `_RAW` column because
- * the library's raw GSR is the conductance, not the counts the SDK's is. `withUnix` adds the
- * `Timestamp_Unix_CAL` column, whose values are the library's plot time when the stream is placed
- * on the sensor's clock (`RealTime` channel of `LogAndStreamProtocol.timeline`).
+ * library's own ECG heart rate and derived lead (`LIBRARY_ONLY`). An ADC line with a PPG or the
+ * resistance amplifier on it is the column of its ID (`PPG_A1` on a Shimmer3R is `PPG`, `PPG_A0`
+ * is `INT_ADC_0`), as shimmer-capture-web names it whatever is on the line. `GSR_RAW` is the counts, the
+ * library's raw `GSR_Skin_Resistance`. `withUnix` adds the `Timestamp_Unix_CAL` column, whose values
+ * are the library's plot time when the stream is placed on the sensor's clock (`RealTime` channel
+ * of `LogAndStreamProtocol.timeline`).
+ *
+ * `packetIds` is the packet's order: the inquiry's channel IDs (`LogAndStreamProtocol.inquiryChannelIds`),
+ * which the firmware lists as it fills the packet, its MCU's ADCs, then the I2C sensors, then the
+ * SPI ones (log-and-stream-common `ShimSens_configureChannels`). So a Shimmer3R's magnetometer
+ * comes before its gyro and low-noise accel. Without it, the columns sort by channel ID, which
+ * matches a Shimmer3 IMU-only stream and not every other.
  */
-export function recordingLayoutCaptureWeb(channels, platform, withUnix) {
+export function recordingLayoutCaptureWeb(channels, platform, withUnix, packetIds) {
     const isCal = (c) => c.format === Format.CALIBRATED;
     const ticks = channels.findIndex((c) => c.name === "Timestamp" && !isCal(c));
     const timestampCal = channels.findIndex((c) => c.name === "Timestamp" && isCal(c));
     const exg = exgNames(channels);
     const unmapped = new Set();
+    const inPacket = new Map();
+    packetIds?.forEach((id, k) => {
+        if (!inPacket.has(id))
+            inPacket.set(id, k);
+    });
+    const byPacket = inPacket.size > 0;
+    /** Its place in the packet; after every channel that has one, if it has none. */
+    const placeOf = (sdk) => inPacket.get(sdk.wire ?? sdk.id) ?? Infinity;
     const raws = [];
     const cals = [];
     const seen = new Set();
@@ -310,15 +412,17 @@ export function recordingLayoutCaptureWeb(channels, platform, withUnix) {
         }
         if (!isCal(c) && sdk.noRaw)
             return;
-        const header = `${sdk.name}_${isCal(c) ? "CAL" : "RAW"}`;
+        const header = isCal(c) ? `${sdk.name}_CAL` : `${sdk.rawName ?? sdk.name}_RAW`;
         if (seen.has(header))
             return;
         seen.add(header);
-        (isCal(c) ? cals : raws).push({ i, header, units: c.units, group: CAL_GROUP[sdk.cal], id: sdk.id, rank: sdk.rank ?? 0 });
+        const entry = { i, header, units: c.units, group: CAL_GROUP[sdk.cal], id: sdk.id, rank: sdk.rank ?? 0, at: placeOf(sdk) };
+        (isCal(c) ? cals : raws).push(entry);
     });
-    // Sorts are stable, so channels that share an ID keep the library's order.
-    raws.sort((a, b) => a.id - b.id);
-    cals.sort((a, b) => a.group - b.group || (a.group === 0 || a.group === 4 ? a.id - b.id : a.rank - b.rank || a.id - b.id));
+    // Sorts are stable, so channels that share a place keep the library's order.
+    const order = (a, b) => (byPacket ? a.at - b.at || a.id - b.id : a.id - b.id);
+    raws.sort(order);
+    cals.sort((a, b) => a.group - b.group || (a.group === 0 || a.group === 4 ? order(a, b) : a.rank - b.rank || a.id - b.id));
     const head = [];
     if (timestampCal >= 0)
         head.push({ i: timestampCal, header: "TIMESTAMP_CAL", units: channels[timestampCal].units });
@@ -332,8 +436,8 @@ export function recordingLayoutCaptureWeb(channels, platform, withUnix) {
     };
 }
 /** The recording's columns in the layout asked for. */
-export function recordingLayout(layout, channels, platform, withUnix) {
-    return layout === "capture-web" ? recordingLayoutCaptureWeb(channels, platform, withUnix) : recordingColumns(channels);
+export function recordingLayout(layout, channels, platform, withUnix, packetIds) {
+    return layout === "capture-web" ? recordingLayoutCaptureWeb(channels, platform, withUnix, packetIds) : recordingColumns(channels);
 }
 // --- Tests and measurements ----------------------------------------------------------------------
 /** The data-rate test's steady rate, counted from `from` (its progress 1 s in); NaN before a
@@ -785,6 +889,42 @@ export const sdDeletableRoots = (lib, kinds) => [
 export const sdInside = (path, roots) => roots.some((r) => path.startsWith(`${r}/`));
 /** A listing's statuses that mean the card has no such folder: FatFs FR_NO_FILE and FR_NO_PATH. */
 export const SD_NOT_FOUND = [4, 5];
+/**
+ * Lists a folder's whole tree on the card, depth-first: each folder's entries in the order the card
+ * gives them, a folder walked as it comes. `held` holds listings already made, by path, which are
+ * not asked for again; `onListed` is told of each listing made. A listing that fails rejects with
+ * the `SdListingError` that `sdListAll` gives, which carries the firmware's status (a root the card
+ * does not have is FR_NO_PATH, `SD_NOT_FOUND`). Folders deeper than `maxDepth` (8, by default, a
+ * guard against a damaged directory table) are not walked; the root is depth 0.
+ */
+export async function sdWalk(session, root, { maxDepth = 8, held = new Map(), onListed, } = {}) {
+    const tree = { dirs: [], files: [], skipped: [], tooDeep: [], totalBytes: 0 };
+    const walk = async (dir, depth) => {
+        let entries = held.get(dir);
+        if (entries === undefined) {
+            entries = await session.sdListAll(dir);
+            onListed?.(dir, entries);
+        }
+        for (const e of entries) {
+            const path = sdChild(dir, e.name);
+            if (e.nameTruncated)
+                tree.skipped.push(path);
+            else if (e.directory) {
+                tree.dirs.push(path);
+                if (depth + 1 > maxDepth)
+                    tree.tooDeep.push(path);
+                else
+                    await walk(path, depth + 1);
+            }
+            else {
+                tree.files.push({ path, size: e.size, modifiedMs: e.modifiedMs });
+                tree.totalBytes += e.size;
+            }
+        }
+    };
+    await walk(root, 0);
+    return tree;
+}
 /**
  * Lists the folders a download's files written beside its data files are in (bindings/CAPTURE.md),
  * once the ticked entries are walked and before any file is downloaded, with Consensys backup layout
@@ -1445,23 +1585,15 @@ export function parseExgBank(text) {
     return hex.map((h) => parseInt(h, 16));
 }
 /**
- * Chip `chip`'s bank set from hex: a new configuration from `edit`'s bytes with those 10 replaced,
- * for the device `identity`, offering the event channel's and audio's settings where the firmware
- * has them. Throws for hex that is not 10 bytes, changing nothing; `edit` is left open, for the
- * caller to close once it takes the new one.
+ * Chip `chip`'s bank set from hex, in `edit` itself (`Configuration.setExgRegisters`): the card and
+ * the sensors then show what the banks hold, and the edit keeps what it knows of the device it was
+ * read from, which an edit made again from its own bytes loses. Throws for hex that is not 10
+ * bytes, changing nothing.
  */
-export function editExgBank(lib, edit, identity, chip, text, firmware = {}) {
+export function setExgBank(edit, chip, text) {
     if (chip !== 0 && chip !== 1)
         throw new Error(`no ExG chip ${chip + 1}`);
-    const values = parseExgBank(text);
-    const bytes = Uint8Array.from(edit.bytes);
-    bytes.set(values, exgBankStart(chip));
-    const next = Configuration.fromBytes(lib, bytes, identity);
-    if (firmware.eventChannel === true)
-        next.setEventChannel(true);
-    if (firmware.audio === true)
-        next.setAudio(true);
-    return next;
+    edit.setExgRegisters(chip, parseExgBank(text));
 }
 /** Reads, over USB, what the Bluetooth connection gives the Device panel: the module's version and
  * the battery, and the name the configuration holds. Each read is its own: one that fails is one
