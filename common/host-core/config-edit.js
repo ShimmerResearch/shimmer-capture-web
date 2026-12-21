@@ -110,6 +110,9 @@ export const EXG_MODE_SENSOR = Object.freeze({
  * the grid. */
 const EXG_SENSORS = new Set(Object.values(EXG_MODE_SENSOR));
 
+/** The raw register bank fields, each set through the library as its bank. */
+const EXG_BANK_FIELD = Object.freeze({ exg1: "exg1", exg2: "exg2" });
+
 /** The ExG panel's Advanced settings and the library's setting for each. The
  * values are the same register codes in both. */
 export const EXG_KNOB_SETTING = Object.freeze({
@@ -173,8 +176,8 @@ export const NOT_ON_HOST_CORE = Object.freeze({
     "The divider itself. A change is made through the library's setSamplingRate, which re-derives every sensor's own rate.",
   wrAccelHrm:
     "Set by Low-Power Mode, as the Java driver sets it: low power off is high performance (high resolution on a Shimmer3). DEV-1797 decision A.",
-  exg1: "The raw register bank. The library edits it through its named ExG settings, which the ECG/EMG card in Sensor Enables uses.",
-  exg2: "The raw register bank. The library edits it through its named ExG settings, which the ECG/EMG card in Sensor Enables uses.",
+  exg1: "The raw register bank, parsed from hex as before and set through the library's setExgRegisters (C ABI 47). The ECG/EMG card in Sensor Enables edits it through the library's named ExG settings.",
+  exg2: "As exg1, for the second chip.",
   calib:
     "The library's calibration is a separate API; a range change rewrites the block through the library.",
   sync: "Multi-Shimmer Sync is Consensys PRO's (decided 16 Dec 2026): the library leaves it out, and the bytes are written back unchanged.",
@@ -271,9 +274,9 @@ const BLOCK_RANGE = Object.freeze({
  * from bytes alone (`Configuration.fromBytes`) has the blocks the bytes hold
  * and the defaults. So an edit is made on the session's configuration, and
  * the next on the same one, for as long as the working image is what the
- * last edit left: every edit made through this editor keeps the chain. An
- * image changed some other way (a raw register bank, a calibration block, a
- * loaded file) is edited from its bytes, and a block such an edit rewrites
+ * last edit left: every edit made through this editor keeps the chain, a
+ * raw ExG register bank included (`setExgBanks`). An image changed some other
+ * way (a calibration block, a loaded file) is edited from its bytes, and a block such an edit rewrites
  * for a new range is taken from the session's configuration making the same
  * edit, when that one lands on the same range: the unit's own calibration for
  * it, not a default (DEV-1797 comment 71040, item 1).
@@ -460,9 +463,26 @@ export function createHostCoreConfigEditor(o) {
     }
   }
 
+  /**
+   * ExG chips' register banks set in the image through the library
+   * (`Configuration.setExgRegisters`, C ABI 47), as one edit. A bank written
+   * as bytes would leave an image no edit made, so the next edit would make
+   * the configuration again from the bytes. That loses the device's
+   * calibrations for the ranges not in use, and the button mode it was read
+   * in. `banks` is `{exg1, exg2}`, ten bytes each; a bank left out stays as it
+   * is.
+   */
+  function setExgBanks(image, banks) {
+    edit(image, (c) => {
+      if (banks.exg1) c.setExgRegisters(0, banks.exg1);
+      if (banks.exg2) c.setExgRegisters(1, banks.exg2);
+    });
+  }
+
   return {
     view,
     edit,
+    setExgBanks,
     /** Whether the last edit was made on the session's configuration. */
     get fromDevice() {
       return chainFromDevice;
@@ -650,6 +670,17 @@ export function hostCoreCodec(sdk, editor) {
       if (field.hcWrite === "samplingRate") {
         const divider = Number(value);
         editor.edit(bytes, (c) => c.setSamplingRate(32768 / divider));
+        return;
+      }
+      const bank = EXG_BANK_FIELD[baseKey(field.key)];
+      if (bank) {
+        /* A bank typed in its raw field: parsed by the web SDK's codec into a
+           copy, then set through the library, so the edit chain holds
+           (`setExgBanks`). */
+        const typed = bytes.slice();
+        sdk.writeInfoMemFieldValue(typed, field, layout, value);
+        const at = sdk.resolveFieldIndex(field, layout);
+        editor.setExgBanks(bytes, { [bank]: typed.subarray(at, at + 10) });
         return;
       }
       if (!viaLibrary(field)) {
