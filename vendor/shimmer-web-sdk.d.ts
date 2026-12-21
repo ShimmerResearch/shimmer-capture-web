@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-declare const SDK_VERSION = "0.5.47";
+declare const SDK_VERSION = "0.5.48";
 
 /**
  * Discriminated kind tag for a data field in an ObjectCluster.
@@ -20682,6 +20682,16 @@ declare class VerisenseBleDevice extends BaseShimmerClient {
      * @returns the hub application firmware version string read back after flashing
      */
     uploadHubFirmware(msbl: Uint8Array | number[], onProgress?: (pagesDone: number, totalPages: number) => void): Promise<string>;
+    /**
+     * Refuse a hub FW upload, before BEGIN erases the hub, over a byte-stream
+     * link (USB) to firmware that cannot pace it. The mid-page chunks get no
+     * reply: BLE's write response paces them, but a Web Serial write returns
+     * once the bytes are buffered, and firmware before
+     * {@link HUB_FW_UPLOAD_STREAM_MIN_FW} misframed back-to-back packets, so the
+     * upload timed out at page 1 with the hub erased (DEV-1816). A sensor that
+     * reports no firmware version is refused too.
+     */
+    private _assertHubUploadLinkSupported;
     /** Build a debug payload `[HUB_FW_UPLOAD, stage, ...stageArgs]`. */
     private _buildHubUploadPayload;
     /** Send one 8208-byte page as in-order <=64-byte chunks; await ACK_NEXT_STAGE. */

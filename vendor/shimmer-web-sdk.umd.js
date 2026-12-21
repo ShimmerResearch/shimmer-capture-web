@@ -13,7 +13,7 @@
      * from it by the Bump step in cut-release.yml — the release bumps this file
      * as well as package.json, so a published bundle reports its own version.
      */
-    const SDK_VERSION = '0.5.47';
+    const SDK_VERSION = '0.5.48';
 
     /**
      * Container for a single decoded sensor frame.
@@ -1897,6 +1897,22 @@
         major: 1,
         minor: 4,
         internal: 23,
+    });
+    /**
+     * First firmware that can take a hub FW upload over a byte-stream link (USB).
+     * The upload's mid-page chunks get no reply, so only the link paces them. Over
+     * BLE the write response does. Over Web Serial a write returns once the bytes
+     * are buffered, so a page goes out back to back, and firmware before DEV-1816
+     * misframed its USB input as soon as two packets met in one transfer: the
+     * upload timed out at page 1, after BEGIN had erased the hub. The release
+     * carrying the DEV-1816 framing fix (v2.02.001 if it is the next patch
+     * release after v2.02.000) frames by length and holds the host off with USB
+     * flow control until each packet has been handled.
+     */
+    const HUB_FW_UPLOAD_STREAM_MIN_FW = Object.freeze({
+        major: 2,
+        minor: 2,
+        internal: 1,
     });
     /** Human-readable labels for Verisense stream-packet sensor IDs. Each ID maps to
      * the device part(s) that produce that stream (some streams interleave several
@@ -42845,6 +42861,7 @@
             if (numPages === 0 || img.length < expectedLen) {
                 throw new Error(`uploadHubFirmware: invalid .msbl (pages=${numPages}, length=${img.length}, expected>=${expectedLen})`);
             }
+            await this._assertHubUploadLinkSupported();
             // BEGIN: device enters bootloader, programs IV/auth/page-count, erases flash.
             try {
                 await this._requestByCommand(ASM_COMMAND.WRITE, ASM_PROPERTY.DEBUG_COMMAND, this._buildHubUploadPayload(HUB_FW_UPLOAD_STAGE.BEGIN, img.subarray(0, MSBL.HEADER_SIZE)), 15000);
@@ -42878,6 +42895,26 @@
             const endRsp = await this._requestByCommand(ASM_COMMAND.WRITE, ASM_PROPERTY.DEBUG_COMMAND, this._buildHubUploadPayload(HUB_FW_UPLOAD_STAGE.END), 8000);
             return new TextDecoder().decode(endRsp.payload).replace(/\0+$/, '').trim();
         }
+        /**
+         * Refuse a hub FW upload, before BEGIN erases the hub, over a byte-stream
+         * link (USB) to firmware that cannot pace it. The mid-page chunks get no
+         * reply: BLE's write response paces them, but a Web Serial write returns
+         * once the bytes are buffered, and firmware before
+         * {@link HUB_FW_UPLOAD_STREAM_MIN_FW} misframed back-to-back packets, so the
+         * upload timed out at page 1 with the hub erased (DEV-1816). A sensor that
+         * reports no firmware version is refused too.
+         */
+        async _assertHubUploadLinkSupported() {
+            if (this._transport?.capabilities.framed !== false)
+                return;
+            const fw = await this._reportedFirmwareVersion();
+            const min = HUB_FW_UPLOAD_STREAM_MIN_FW;
+            if (fw && compareVerisenseFirmwareVersion(fw, min) >= 0)
+                return;
+            throw new Error(`uploadHubFirmware: over USB the hub upload needs firmware >= ${formatVerisenseFirmwareVersion(min)} ` +
+                `(this sensor reports ${fw ? formatVerisenseFirmwareVersion(fw) : 'no firmware version'}); ` +
+                'upload it over BLE instead. Nothing was sent and the hub was not erased');
+        }
         /** Build a debug payload `[HUB_FW_UPLOAD, stage, ...stageArgs]`. */
         _buildHubUploadPayload(stage, stageArgs = []) {
             const a = stageArgs instanceof Uint8Array ? stageArgs : new Uint8Array(stageArgs);
@@ -42906,8 +42943,10 @@
                     await this._requestByCommand(ASM_COMMAND.WRITE, ASM_PROPERTY.DEBUG_COMMAND, payload, 6000);
                 }
                 else {
-                    // Mid-page chunk: reliable, in-order delivery via write-with-response,
-                    // with no application-level reply from the device.
+                    // Mid-page chunk: no application-level reply from the device. Over
+                    // BLE the write response paces it; over USB, which ignores
+                    // withResponse, the firmware's USB flow control does, from the version
+                    // _assertHubUploadLinkSupported() requires (DEV-1816).
                     await this.writeBytes(buildMessage(ASM_COMMAND.WRITE, ASM_PROPERTY.DEBUG_COMMAND, payload), {
                         withResponse: true,
                     });
