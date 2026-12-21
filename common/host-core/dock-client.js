@@ -18,6 +18,8 @@
 
 import { TransportLink } from "./transport-link.js";
 import {
+  factoryTestDeadline,
+  factoryTestOutcomeError,
   factoryTestSuiteProblem,
   HostCoreGapError,
   hostCoreGapNote,
@@ -388,8 +390,10 @@ export class HostCoreDockClient {
    * with the report. The dock gives the report in one piece when the test
    * ends, so `opts.onChunk` gets it once. `opts.signal` stops the wait, as
    * over Bluetooth: the sensor finishes its report, and calls made meanwhile
-   * wait for it (`whenFactoryTestIdle`). An older library, whose dock session
-   * takes no options, cannot stop the wait.
+   * wait for it (`whenFactoryTestIdle`). `opts.timeoutMs` stops it the same
+   * way and rejects as a timeout; a refused or unanswered run rejects with the
+   * panel's reason (DEV-1808). An older library, whose dock session takes no
+   * options, cannot stop the wait.
    */
   async runFactoryTest(type, opts = {}) {
     const problem = factoryTestSuiteProblem(this._identity(), type);
@@ -407,13 +411,18 @@ export class HostCoreDockClient {
       delivered = true;
       opts.onChunk?.(text, text);
     };
+    const deadline = factoryTestDeadline(opts);
     const run = takesOptions
-      ? s.factoryTest(type, { onText, signal: opts.signal })
+      ? s.factoryTest(type, { onText, signal: deadline.signal })
       : s.factoryTest(type);
     this._factoryTest = run.catch(() => {});
     this.onFactoryTestStateChange?.("running");
     try {
-      const r = await run;
+      const r = await run.catch((e) => {
+        throw deadline.timedOut ? deadline.error() : e;
+      });
+      const notRun = factoryTestOutcomeError(this._api, r);
+      if (notRun) throw notRun;
       if (r.report && !delivered) opts.onChunk?.(r.report, r.report);
       /* Refused, unanswered or cut off with nothing printed: a failure, as
          the web SDK's rejects, rather than an empty report. */
@@ -429,6 +438,7 @@ export class HostCoreDockClient {
       }
       return r.report;
     } finally {
+      deadline.done();
       this._factoryTest = null;
       this.onFactoryTestStateChange?.("idle");
     }
