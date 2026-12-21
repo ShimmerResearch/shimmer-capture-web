@@ -1176,6 +1176,10 @@ export function createMockShimmer3RTransport(opts = {}) {
   /* Firmware with the sound-level channel (DEV-1413), which is built on top of
      audio recording. */
   const soundLevelBuilt = audioBuilt && !!opts.soundLevel;
+  /* Whether the card holds the event and audio files that firmware writes.
+     Off is a card that has never had one: no events/ or audio/ folder, so a
+     listing of either is FR_NO_PATH (DEV-1806). */
+  const companionFilesOnCard = opts.sdCompanions !== false;
   /**
    * The recorder: the session it is in, if any, and that session's first
    * fault. `fatal` faults stop the recording and leave logging running.
@@ -2280,8 +2284,12 @@ export function createMockShimmer3RTransport(opts = {}) {
   const shimmerName = `Shimmer_${mac.slice(-4).toUpperCase()}`;
   let sdFiles = [
     ...buildSyntheticCard(shimmerName),
-    ...(eventChannel ? buildSyntheticEventFiles(shimmerName) : []),
-    ...(audioBuilt ? buildSyntheticAudioFiles(shimmerName, mac) : []),
+    ...(eventChannel && companionFilesOnCard
+      ? buildSyntheticEventFiles(shimmerName)
+      : []),
+    ...(audioBuilt && companionFilesOnCard
+      ? buildSyntheticAudioFiles(shimmerName, mac)
+      : []),
   ];
   let sdDirs = derivedDirs(sdFiles);
 

@@ -1252,8 +1252,18 @@ export class HostCoreShimmerClient {
     return { freeKB: r.figures[0], totalKB: r.figures[1] };
   }
 
+  /* A folder, 16 entries at a time. Not the library's sdListAll: it throws a
+     plain Error for a listing that is not complete, without the firmware's
+     status, and the SD panel tells a folder the card does not have (FatFs
+     FR_NO_FILE, FR_NO_PATH) from a failure by that status (DEV-1806). */
   async sdListDir(path) {
-    const entries = await this.session.sdListAll(path);
+    const entries = [];
+    for (;;) {
+      const r = await this.session.sdListDirectory(path, entries.length);
+      if (!r.complete) throw this._sdError(r, `the SD listing of ${path}`);
+      entries.push(...r.entries);
+      if (r.figures[1] !== 1 || r.entries.length === 0) break;
+    }
     return entries.map((e) => sdDirEntry(e));
   }
 
