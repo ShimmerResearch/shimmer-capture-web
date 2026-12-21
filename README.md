@@ -50,8 +50,9 @@ WebAssembly, is the default. Its build ships with the page in
 [`vendor/host-core/`](./vendor/host-core/), under its own licence (`LICENSE`
 there). The **web SDK**'s own protocol code runs with `?engine=sdk`, and the page
 falls back to it if the library won't load. Either way the web SDK still supplies
-the Web Bluetooth and Web Serial links, the configuration schema and the CSV
-recorder.
+the Web Bluetooth and Web Serial links and the configuration schema. The CSV
+recorder is the page's own, and each engine lays out its columns (see
+[The recording](#the-recording)).
 
 - The header says which engine runs, with that engine's own version:
   `Engine: shimmer-host-core 0.1.0` or `Engine: web SDK 0.5.46`. Hover over it
@@ -615,7 +616,23 @@ counting from the stream's first sample, so the plot and the CSV never
 disagree about when something happened. Alongside it a statistics strip
 reads the achieved rate, the configured rate, packet loss — measured against
 gaps in the _device_ clock, not host arrival times, so host Bluetooth buffering
-cannot invent losses — throughput, frame count and elapsed time.
+cannot invent losses — the link CRC's verdict, throughput, frame count and
+elapsed time.
+
+Each engine supplies the strip's figures with the same rules:
+
+- **On the web SDK** they come from its `StreamStatsTracker`.
+- **On host-core** they come from the library's `StreamFigures`, with two
+  additions:
+
+  - **Received** is the library's share of the device's packets that arrived.
+    The web SDK has no such figure, and the cell reads `–` there.
+  - **CRC** counts the packets the library dropped for failing the link CRC.
+    It drops them before the page sees them.
+
+  The rate and throughput are the library's window figures (`deviceRateHz`,
+  `throughputBps`), with the tracker's rules: a two-second window, and the
+  rate taken over the samples' span on the sensor's clock.
 
 ### SD logging, with or without a stream
 
@@ -727,6 +744,21 @@ writes so one script can read either tool's files. Alongside them:
 counter in ticks, `TIMESTAMP_CAL` as the device's own clock in milliseconds
 (unwrapped), and `Timestamp_Unix_CAL` as wall-clock milliseconds whenever the
 axis has an anchor.
+
+**On the host-core engine the library writes the file's lines.** It uses its
+`recordingLayout`, `recordingHeader` and `recordingRow`, over each sample's
+values (`common/host-core/recording.js`). The file matches the web SDK engine's
+in header, units and values:
+
+- **Columns in packet order.** The `_RAW` columns, and the calibrated ADC and
+  ExG columns, are in the order the sensor sends them. The page gives the
+  library the inquiry's channel IDs, which set that order.
+- **`GSR_RAW`.** The column holds the GSR counts.
+
+`common/dev/recording-parity.mjs` holds the two engines' files to each other.
+It runs eleven stream shapes, each with the link CRC off and on, and CI runs it
+too. Before DEV-1803 the host-core engine's file put its calibrated columns in
+another order, and named a Shimmer3R's PPG channel `INT_EXP_ADC_A1`.
 
 ### Button and TTL events
 

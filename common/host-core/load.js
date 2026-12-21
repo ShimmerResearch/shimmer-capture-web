@@ -223,7 +223,7 @@ let loading = null;
  * shimmer-host-core's library and its binding's classes, loaded once.
  * Rejects with `HostCoreMissingError` when the build isn't on this server.
  *
- * @returns {Promise<{lib: object, api: object, web: object, source: object|null, loadMs: number, wasmBytes: number}>}
+ * @returns {Promise<{lib: object, api: object, web: object, capture: object, source: object|null, loadMs: number, wasmBytes: number}>}
  */
 export function loadHostCore() {
   loading ??= (async () => {
@@ -237,13 +237,17 @@ export function loadHostCore() {
        (if820.js: its GATT service). The adapters read every name from `api`,
        the root's and those two families' together. `web` is the binding's
        browser links: the Bluetooth module update runs over its BleLink's
-       update channel (client.js). */
-    const [root, logandstream, if820, wasm, web] = await Promise.all([
+       update channel (client.js). `capture` is the library's own help for a
+       capture app: the recording's layout and lines, and the stream's
+       figures, which the recorder and the stats strip use on this engine
+       (DEV-1803). */
+    const [root, logandstream, if820, wasm, web, capture] = await Promise.all([
       import(new URL("index.js", VENDOR).href),
       import(new URL("logandstream.js", VENDOR).href),
       import(new URL("if820.js", VENDOR).href),
       import(new URL("wasm.js", VENDOR).href),
       import(new URL("web.js", VENDOR).href),
+      import(new URL("capture.js", VENDOR).href),
     ]);
     const api = { ...root, ...logandstream, ...if820 };
     const res = await fetch(new URL("shimmer_host_core.wasm", VENDOR));
@@ -265,6 +269,7 @@ export function loadHostCore() {
       lib,
       api,
       web,
+      capture,
       source,
       loadMs: performance.now() - t0,
       wasmBytes: bytes.byteLength,

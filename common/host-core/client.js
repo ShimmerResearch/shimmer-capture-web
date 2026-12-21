@@ -1815,6 +1815,8 @@ export class HostCoreShimmerClient {
         this._api.Format,
         this._timeline,
         this._packetOrder(),
+        this.generation,
+        this.session.protocol.inquiryChannelIds ?? null,
       );
       this._framesFor = ch;
       if (this._frames.unmapped.length) {
