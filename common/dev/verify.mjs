@@ -3440,6 +3440,30 @@ check(
   calS3.sensors.find((s) => s.key === "gyro").sens,
 );
 
+/* DEV-1804: the special revision counts. An SRx-y-171 Shimmer3 has the new IMU
+   (the Java driver's isSupportedNewImuSensors, and shimmer-host-core's), and
+   the page read it as old until then: it left the special revision out. */
+await goto(`${BASE}?mock=1&hw=3&srBoard=48-2-171`);
+check(
+  "connect to a Shimmer3 on an SRx-y-171 board",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const calS3s171 = await evaluate(`
+  ${CAL}
+  document.querySelector('.tabs [data-tab=tabCal]').click();
+  role('read').click();
+  await new Promise(r => setTimeout(r, 2500));
+  return {
+    hw: document.getElementById('idHw').textContent,
+    mag: P().querySelector('[data-cal-sensor=mag] .cal-chip')?.textContent ?? null,
+  };
+`);
+check(
+  "an SRx-y-171 Shimmer3 is calibrated as the new IMU, whatever its board revision",
+  calS3s171.hw === "Shimmer3 GSR+ (SR48-2-171)" && calS3s171.mag === "LSM303AHTR",
+  JSON.stringify(calS3s171),
+);
+
 // ===========================================================================
 // Calibration on a sensor that will not say what it is.
 // ===========================================================================
@@ -9679,6 +9703,7 @@ const arResume = await evaluate(`${AR}
     logged: logHas(/reconnected after 1 try/),
     restarting: logHas(/restarting the stream$/),
     toasts: toasts(),
+    engine: window.__reconnectEngine,
   };
 `);
 check(
@@ -9704,6 +9729,11 @@ check(
     arResume.restarting &&
     arResume.toasts.some((t) => /Reconnected and streaming again/.test(t)),
   JSON.stringify({ ...arResume, during: undefined }),
+);
+check(
+  "and the reconnect, with its stream resume, is run by the engine streaming",
+  arResume.engine === (CORE ? "host-core" : "sdk"),
+  String(arResume.engine),
 );
 check(
   "the setting is remembered in this browser",

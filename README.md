@@ -177,8 +177,8 @@ that was running starts again:
   the stream. The firmware stops the stream when the link drops but keeps an SD
   log going, so a stream with SD logging comes back as a plain stream while the
   log is still running, and as stream and log only if the sensor says the log
-  ended too (it was switched off and on). The SDK's `planStreamResume` makes
-  that call.
+  ended too (it was switched off and on). The engine's `planStreamResume`
+  makes that call.
 - **What doesn't.** Samples sent while the link was down are lost; the card has
   them if it was logging. A CSV recording is closed when the link drops, as
   before, and a new one needs a click, because the file picker does. A page
@@ -189,6 +189,19 @@ that was running starts again:
 Checked against the mock (below); a real sensor walked out of range has not
 been run yet. On a Shimmer3 with an RN4678 at v1.23, a Classic reconnect while
 it logs can leave it ignoring Bluetooth until it is power-cycled (DEV-1384).
+
+
+**The engine runs the reconnect.** On the host-core engine the tries, their
+waits and the stream's resume are shimmer-host-core's `startAutoReconnect` and
+`planStreamResume` (`common/host-core/reconnect.js`, DEV-1804); on
+`?engine=sdk`, the web SDK's. Both keep the same timings and the same resume
+rule. Both ignore a throw from the page's own handlers, and both give a try
+that connects late the reason it was given up for. The page closes such a link
+only after your Cancel, which it knows itself, never when another try has
+already reconnected.
+
+`common/dev/reconnect-parity.mjs` runs both loops on one fake clock over eleven
+scenarios and the resume rule over 40 statuses, and CI runs it too.
 
 ### The strip at the top
 
