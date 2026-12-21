@@ -1,18 +1,25 @@
-/**
- * One device on one link, through the protocol: the host every platform shares, so that an app
- * handles samples and states rather than bytes and timers.
- *
- *     const lib = await loadWasm(fetch("shimmer_host_core.wasm"));   // or new HostCore(core)
- *     const link = new BleLink(await requestShimmer());   // a browser's: the package's /web
- *     const session = new ShimmerSession(lib, link, { onSample: (values) => ... });
- *     await session.start();             // opens the link, then the handshake; READY
- *     await session.startStreaming();
- *     await session.stopStreaming();
- *     await session.close();
- *
- * `ShimmerSession` takes any `Link` (bindings/HOST.md), so the same host runs over a fake one:
- * `TraceSensor` answers from a recorded session, for an app with no hardware.
- */
+/** A listing that did not complete (`ShimmerSession.sdListAll`), with its result: the message, and the
+ * firmware's FatFs status, by which a folder the card does not have (FR_NO_FILE 4, FR_NO_PATH 5)
+ * is told from a listing that failed. */
+export class SdListingError extends Error {
+    /** The listing's result: not complete, with its status and message. */
+    result;
+    /** The path that was listed. */
+    path;
+    /** The entries listed before it failed: 0 when the first page did. */
+    listed;
+    constructor(path, result, listed) {
+        super(result.message);
+        this.name = "SdListingError";
+        this.path = path;
+        this.result = result;
+        this.listed = listed;
+    }
+    /** The firmware's FatFs status, null where the result has none. */
+    get status() {
+        return this.result.status;
+    }
+}
 import { If820Update } from "../if820/update.js";
 import { UpdateChannelError } from "../link.js";
 import { EventType, State, monotonicMs, nameOf } from "../types.js";
@@ -373,14 +380,15 @@ export class ShimmerSession {
     sdListDirectory(path, start = 0) {
         return this.sdCall(() => this.protocol.sdListDirectory(path, start), STEP_MS, `the SD listing of ${path}`);
     }
-    /** Every entry of a directory, asked for 16 at a time until none follow; rejects with the
-     * message of a listing that is not complete. */
+    /** Every entry of a directory, asked for 16 at a time until none follow; rejects with an
+     * `SdListingError` for a listing that is not complete, which carries its result and the
+     * firmware's status. */
     async sdListAll(path) {
         const entries = [];
         for (;;) {
             const r = await this.sdListDirectory(path, entries.length);
             if (!r.complete)
-                throw new Error(r.message);
+                throw new SdListingError(path, r, entries.length);
             entries.push(...r.entries);
             if (r.figures[1] !== 1 || r.entries.length === 0)
                 return entries;

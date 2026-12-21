@@ -53,6 +53,14 @@ export const NameField = {
     /** The USB manufacturer, as it is. */
     USB_MANUFACTURER: 3,
 };
+/** The platform that wrote a name record, as its flags give it (C ABI 47): recorded by the firmware
+ * that wrote the names, never enforced. `protocol.namesPlatform`. */
+export const NamePlatform = {
+    UNKNOWN: 0,
+    SHIMMER3: 1,
+    SHIMMER3R: 2,
+    SHIMMER4_SDK: 3,
+};
 export const NamesResult = {
     /** A NAMES_RESULT's result; null for any other event. */
     of: eventValue([EventType.NAMES_RESULT], (e) => namesResultFrom(e.values, e.message)),

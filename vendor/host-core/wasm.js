@@ -376,6 +376,9 @@ export class WasmCore {
     logandstreamNamesValid(p) {
         return this.x.shimmer_host_core_logandstream_names_valid(p);
     }
+    logandstreamNamesPlatform(p) {
+        return this.x.shimmer_host_core_logandstream_names_platform(p);
+    }
     logandstreamNameLimit(p, field) {
         return this.x.shimmer_host_core_logandstream_name_limit(p, field);
     }
@@ -517,6 +520,9 @@ export class WasmCore {
     }
     logandstreamConfigSetExgMode(c, i) {
         return this.x.shimmer_host_core_logandstream_config_set_exg_mode(c, i);
+    }
+    logandstreamConfigSetExgRegisters(c, chip, registers) {
+        return this.withBytes(registers, (ptr, len) => this.x.shimmer_host_core_logandstream_config_set_exg_registers(c, chip, ptr, len));
     }
     logandstreamConfigRateRowCount(c) {
         return this.x.shimmer_host_core_logandstream_config_rate_row_count(c);
@@ -1003,6 +1009,12 @@ export class WasmCore {
     if820Unsupported(p) {
         return this.text(this.x.shimmer_host_core_if820_unsupported(p));
     }
+    if820UnsupportedReason(p) {
+        return this.x.shimmer_host_core_if820_unsupported_reason(p);
+    }
+    if820Crc32(data) {
+        return this.withBytes(data, (ptr, len) => this.x.shimmer_host_core_if820_crc32(ptr, len)) >>> 0;
+    }
     if820ModuleVersion(p, banner) {
         return this.withText(banner, (b) => this.text(this.x.shimmer_host_core_if820_module_version(p, b)));
     }
@@ -1198,6 +1210,9 @@ export class WasmCore {
     }
     logandstreamDockNamesProblem(d) {
         return this.text(this.x.shimmer_host_core_logandstream_dock_names_problem(d));
+    }
+    logandstreamDockNamesPlatform(d) {
+        return this.x.shimmer_host_core_logandstream_dock_names_platform(d);
     }
     logandstreamDockBuildNames(d, btClassic, ble, usbProduct, usbManufacturer) {
         return this.withText(btClassic, (c) => this.withText(ble, (b) => this.withText(usbProduct, (u) => this.withText(usbManufacturer, (m) => this.bytesOut(this.x.shimmer_host_core_logandstream_dock_build_names(d, c, b, u, m, this.scratch))))));
