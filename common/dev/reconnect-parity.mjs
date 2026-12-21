@@ -14,8 +14,7 @@
  * reconnect ended. Then it compares the two resume rules over every state
  * before the drop and every status after it.
  *
- * A difference listed in KNOWN is reported and does not fail the run: the page
- * does not read it, and its comment says why. Any other fails it.
+ * Any difference fails the run.
  */
 
 import { readFile } from "node:fs/promises";
@@ -158,24 +157,6 @@ const SCENARIOS = [
 ];
 
 /** Differences the page does not read, with why. */
-const KNOWN = {
-  "a try given up on connects after another reconnected": {
-    why:
-      "a try that connects after the reconnect ended is abandoned 'cancelled' by " +
-      "shimmer-host-core and with the reason it was given up for ('timeout') by " +
-      "the web SDK; the page closes such a link only after its own Cancel",
-    allow: (a, b) =>
-      JSON.stringify(a.map(stripLateReason)) ===
-      JSON.stringify(b.map(stripLateReason)),
-  },
-};
-
-function stripLateReason(e) {
-  return e[1] === "abandon" && e[4] === true
-    ? [e[0], e[1], e[2], "?", e[4]]
-    : e;
-}
-
 async function run(engine, sc) {
   const clock = fakeClock();
   const events = [];
@@ -230,14 +211,12 @@ for (const sc of SCENARIOS) {
   const a = await run(web, sc);
   const b = await run(core, sc);
   const same = JSON.stringify(a.events) === JSON.stringify(b.events);
-  const known = KNOWN[sc.name];
   const ended = a.result && b.result;
   let verdict;
   if (!ended) {
     verdict = "NEVER ENDED";
     failures++;
   } else if (same) verdict = "agree";
-  else if (known?.allow(a.events, b.events)) verdict = "differ (known)";
   else {
     verdict = "DIFFER";
     failures++;
@@ -246,7 +225,6 @@ for (const sc of SCENARIOS) {
   if (verbose || verdict !== "agree") {
     console.log(`    web SDK:\n      ${fmt(a.events)}`);
     console.log(`    host-core:\n      ${fmt(b.events)}`);
-    if (known && verdict === "differ (known)") console.log(`    ${known.why}`);
   }
 }
 
@@ -284,6 +262,6 @@ failures += resumeDiffs;
 console.log(
   failures
     ? `\n${failures} difference(s) the page would see`
-    : "\nevery scenario agrees, but for the known difference the page does not read",
+    : "\nevery scenario agrees",
 );
 process.exit(failures ? 1 : 0);

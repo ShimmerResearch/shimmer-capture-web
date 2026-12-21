@@ -15,20 +15,16 @@
  *   back as a stream, and as stream and log only when the status read after
  *   the reconnect says the log ended too.
  *
- * What this adds, so the page loses nothing it had:
- * - **A throw from the page's handlers is ignored**, as the web SDK's loop
- *   ignored it. The library's loop runs `abandon` and `onAttemptFailed` inside
- *   its own step, so a throw there would end the step part-way: the reconnect
- *   would neither try again nor end.
- * - **The web SDK's names** for an outcome (`gave-up`) and a resume
- *   (`start-streaming`, `start-streaming-and-logging`), which the page reads.
- *
- * One rule differs, and the page goes by its own state rather than either:
- * a try that connects after the reconnect has ended is reported as abandoned
- * `cancelled` by the library however the reconnect ended, and by the web SDK
- * with the reason it was abandoned for. The page closes such a link only when
- * the user cancelled (its `autoReconnectBlocked`), never when another try
+ * The library also guards the page's handlers, as the web SDK's loop did: a
+ * throw from `abandon` or `onAttemptFailed` is ignored, and the reconnect goes
+ * on. A try that connects after the reconnect has ended is abandoned with the
+ * reason it was given up for, and `late` set. The page closes such a link only
+ * when the user cancelled (its `autoReconnectBlocked`), never when another try
  * already reconnected.
+ *
+ * What this adds is the web SDK's names for an outcome (`gave-up`) and a
+ * resume (`start-streaming`, `start-streaming-and-logging`), which the page
+ * reads.
  */
 
 const OUTCOMES = Object.freeze({
@@ -42,18 +38,6 @@ const RESUMES = Object.freeze({
   startStreaming: "start-streaming",
   startStreamingAndLogging: "start-streaming-and-logging",
 });
-
-/** Calls `fn`, ignoring a throw or a rejected promise from it. */
-function quietly(fn) {
-  return (info) => {
-    try {
-      const r = fn?.(info);
-      if (r && typeof r.catch === "function") r.catch(() => undefined);
-    } catch {
-      /* the page's handler; the reconnect goes on */
-    }
-  };
-}
 
 /**
  * The reconnect's engine, from the library the page loaded (load.js).
@@ -75,8 +59,8 @@ export function hostCoreReconnect(hostCore) {
     start(options) {
       const run = api.startAutoReconnect(lib, {
         attempt: options.attempt,
-        abandon: quietly(options.abandon),
-        onAttemptFailed: quietly(options.onAttemptFailed),
+        abandon: options.abandon,
+        onAttemptFailed: options.onAttemptFailed,
         ...(options.policy ? { policy: options.policy } : {}),
         /* The web SDK's `timers`, which a test passes; the library calls
            them its `clock`. */

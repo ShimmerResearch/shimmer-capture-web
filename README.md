@@ -195,14 +195,10 @@ it logs can leave it ignoring Bluetooth until it is power-cycled (DEV-1384).
 waits and the stream's resume are shimmer-host-core's `startAutoReconnect` and
 `planStreamResume` (`common/host-core/reconnect.js`, DEV-1804); on
 `?engine=sdk`, the web SDK's. Both keep the same timings and the same resume
-rule. Two things are the page's until the library takes them (DEV-1805):
-
-- **A try that connects late** is closed only after your Cancel, which the
-  page knows itself. The library reports every late try as cancelled, even one
-  that connects after another try has reconnected, so the page does not go by
-  the reason it gives.
-- **The page's own handlers** are guarded, so one that throws cannot stop the
-  library's loop between tries.
+rule. Both ignore a throw from the page's own handlers, and both give a try
+that connects late the reason it was given up for. The page closes such a link
+only after your Cancel, which it knows itself, never when another try has
+already reconnected.
 
 `common/dev/reconnect-parity.mjs` runs both loops on one fake clock over eleven
 scenarios and the resume rule over 40 statuses, and CI runs it too.
