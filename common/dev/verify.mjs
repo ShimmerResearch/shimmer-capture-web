@@ -950,12 +950,12 @@ check(
   "edit marks dirty and changes the byte the in-byte-mask tooltip names",
   edit.dirty &&
     edit.changed[0] === "byte 6 (0x6)" &&
-    /* On host-core a range change also writes the sensor's own calibration
-       for the new range into the WR accel block (bytes 97-117), as the Java
-       driver does; nothing else moves. */
-    (CORE
-      ? edit.changed.length > 1 && edit.changed.slice(1).every(inBytes(97, 117))
-      : edit.changed.length === 1) &&
+    /* A range change also writes the sensor's own calibration for the new
+       range into the WR accel block (bytes 97-117), as the Java driver does;
+       nothing else moves. On host-core the library does it; on the web SDK,
+       its applyCalibrationRules (DEV-1818). */
+    edit.changed.length > 1 &&
+    edit.changed.slice(1).every(inBytes(97, 117)) &&
     // in-byte mask: bits 2-3 is 0x0C, not the unshifted 0x03
     edit.tooltip === "byte 6, bits 2-3 (mask 0x0C)" &&
     // each half of a composite is shifted by its OWN shift
@@ -1000,11 +1000,11 @@ check(
      That derivation arrived with the rate-coverage work and this pin was never
      updated for it. Pressure itself moves byte 5 alone, which a fresh page
      confirms: one change, one byte. */
-  /* On host-core, seven: the WR accel calibration block the range change
-     rewrote, and the two ExG register banks, blank in the mock, which the
-     library fills with the Java driver's defaults at the first sensor change
-     (bytes 10-29). */
-  sens.pill === (CORE ? "7 changes" : "4 changes") &&
+  /* Five with the WR accel calibration block the range change rewrote, on
+     both engines (DEV-1818). On host-core, seven: also the two ExG register
+     banks, blank in the mock, which the library fills with the Java driver's
+     defaults at the first sensor change (bytes 10-29). */
+  sens.pill === (CORE ? "7 changes" : "5 changes") &&
     sens.changed.includes("byte 5 (0x5)") &&
     sens.changed.includes("byte 7 (0x7)") &&
     sens.changed.every(
@@ -1016,7 +1016,8 @@ check(
           "byte 6 (0x6)",
           "byte 7 (0x7)",
         ].includes(b) ||
-        (CORE && (inBytes(10, 29)(b) || inBytes(97, 117)(b))),
+        inBytes(97, 117)(b) ||
+        (CORE && inBytes(10, 29)(b)),
     ),
   JSON.stringify(sens),
 );
@@ -2078,12 +2079,11 @@ const round = await evaluate(`
 check(
   "InfoMem hex view round-trips a Save then Load",
   round.savedBytes === 384 &&
-    /* On host-core the range edit also rewrites the WR accel calibration
-       block (bytes 97-117) with the new range's. */
-    (CORE
-      ? round.mutated.bytes[0] === "byte 6 (0x6)" &&
-        round.mutated.bytes.slice(1).every(inBytes(97, 117))
-      : round.mutated.changed === 1) &&
+    /* The range edit also rewrites the WR accel calibration block (bytes
+       97-117) with the new range's, on both engines (DEV-1818). */
+    round.mutated.bytes[0] === "byte 6 (0x6)" &&
+    round.mutated.bytes.length > 1 &&
+    round.mutated.bytes.slice(1).every(inBytes(97, 117)) &&
     round.loaded.changed === 0 &&
     round.loaded.hidden &&
     /0 of 384 bytes differ/.test(round.loaded.banner),
@@ -6792,37 +6792,26 @@ const refreshHook = await evaluate(`
   await new Promise(r => requestAnimationFrame(r));
   const kept = { pill: pill('calib.gyro'), off: cells('calib.gyro', 'offset'),
                  sens: cells('calib.gyro', 'sens'), faint: faint('calib.gyro') };
+  /* host-core logs the library's derived change, the web SDK engine its own
+     line (DEV-1818). */
   const said = [...document.querySelectorAll('#log .log-line')].map(l => l.textContent)
-    .filter(l => /derived .*Calibration rewritten/.test(l)).length;
+    .filter(l => /derived .*Calibration rewritten|calibration: .* set for the configured range/.test(l)).length;
   return { before, moved, kept, said };
 `);
-if (CORE) {
-  check(
-    "changing the range writes the sensor's own calibration for the new range into the block, as the Java driver does",
-    /* host-core: a range change writes the calibration the sensor's dump
-       holds for the new range (the mock's: 14 at 2000 dps), so the block holds
-       real values and nothing is greyed. */
-    refreshHook.before.pill === "configured: +/- 250dps" &&
-      refreshHook.before.sens.join(",") === "114,114,114" &&
-      refreshHook.moved.pill === "configured: +/- 2000dps" &&
-      refreshHook.moved.sens.join(",") === "14,14,14" &&
-      refreshHook.moved.faint === 0,
-    `${refreshHook.before.pill} ${refreshHook.before.sens[0]} → ${refreshHook.moved.pill} ${refreshHook.moved.sens[0]}, ${refreshHook.moved.faint} greyed`,
-  );
-} else check(
-  "changing the range repaints the block's range chip and its greyed defaults",
-  /* The mock's stored image configures 250 dps, not 125 — so the default
-     sensitivity it shows is 114, the 11400 of the seed table over 100. This
-     pin said 125 dps and 229, which was the image's default before the mock
-     grew a realistic one; the rest of the check (the range change moving the
-     chip and the greyed defaults to 2000 dps and 14) was right all along. */
+check(
+  "changing the range writes the sensor's own calibration for the new range into the block, as the Java driver does",
+  /* A range change writes the calibration the sensor's dump holds for the
+     new range (the mock's: 14 at 2000 dps), so the block holds real values
+     and nothing is greyed. The firmware stores the block a write carries
+     under the range it selects, so leaving the old range's block there would
+     file it under the new range. On host-core the library does this; on the
+     web SDK engine, the web SDK's applyCalibrationRules (DEV-1818). */
   refreshHook.before.pill === "configured: +/- 250dps" &&
     refreshHook.before.sens.join(",") === "114,114,114" &&
     refreshHook.moved.pill === "configured: +/- 2000dps" &&
-    // 2000 dps is a far coarser LSB, so the default sensitivity really moves.
     refreshHook.moved.sens.join(",") === "14,14,14" &&
-    refreshHook.moved.faint === 15,
-  `${refreshHook.before.pill} ${refreshHook.before.sens[0]} → ${refreshHook.moved.pill} ${refreshHook.moved.sens[0]}`,
+    refreshHook.moved.faint === 0,
+  `${refreshHook.before.pill} ${refreshHook.before.sens[0]} → ${refreshHook.moved.pill} ${refreshHook.moved.sens[0]}, ${refreshHook.moved.faint} greyed`,
 );
 check(
   "and it leaves every OTHER block alone",
@@ -6830,27 +6819,75 @@ check(
     refreshHook.moved.otherSens.join(",") === "1672,1672,1672",
   `${refreshHook.moved.otherPill}, ${refreshHook.moved.otherSens.join(",")}`,
 );
-if (CORE) {
-  check(
-    "a value typed into the block is replaced by the new range's calibration on a range change, and the log says the block was rewritten",
-    /* The library has no call to take a typed calibration for its range
-       (its calibration is a separate API), so a range change writes the
-       sensor's calibration for the new range over it: 125 dps's 229 and a
-       zero offset here. The log names the rewrite each time. */
-    refreshHook.kept.pill === "configured: +/- 125dps" &&
-      refreshHook.kept.off.join(",") === "0,0,0" &&
-      refreshHook.kept.sens.join(",") === "229,229,229" &&
-      refreshHook.said >= 2,
-    `offset ${refreshHook.kept.off.join(",")}, sensitivity ${refreshHook.kept.sens.join(",")}, ${refreshHook.said} rewrite(s) logged`,
-  );
-} else check(
-  "a block holding real values keeps them — only its chip follows the range",
+check(
+  "a value typed into the block is replaced by the new range's calibration on a range change, and the log says the block was rewritten",
+  /* A calibration typed at 2000 dps is 2000 dps's, so a range change writes
+     the sensor's calibration for the new range over it: 125 dps's 229 and a
+     zero offset here. Kept, the firmware would file 2000 dps's numbers under
+     125 dps. The log names the rewrite each time. */
   refreshHook.kept.pill === "configured: +/- 125dps" &&
-    refreshHook.kept.off.join(",") === "777,0,0" &&
-    // Still the 2000 dps figure it was edited alongside, NOT re-defaulted.
-    refreshHook.kept.sens.join(",") === "14,14,14" &&
-    refreshHook.kept.faint === 0,
-  `offset ${refreshHook.kept.off.join(",")}, sensitivity ${refreshHook.kept.sens.join(",")}, ${refreshHook.kept.faint} greyed`,
+    refreshHook.kept.off.join(",") === "0,0,0" &&
+    refreshHook.kept.sens.join(",") === "229,229,229" &&
+    refreshHook.said >= 2,
+  `offset ${refreshHook.kept.off.join(",")}, sensitivity ${refreshHook.kept.sens.join(",")}, ${refreshHook.said} rewrite(s) logged`,
+);
+
+/* With no calibration dump to read (the dock's link has no dump commands),
+   a range set back to the one the sensor is on must give the block the
+   sensor's own calibration back, not the default for that range: Apply would
+   otherwise write the default over the unit's own calibration (DEV-1818). The
+   mock's blocks hold the defaults, so the pass first gives its gyro block a
+   calibration of its own, through the page's Apply. */
+await goto(`${BASE}?mock=1&link=usb`);
+check(
+  "connect over the dock's link for the no-dump pass",
+  (await evaluate(CONNECT)) === "connected via mock",
+);
+const noDump = await evaluate(`
+  document.querySelector('.tabs [data-tab=tabConfig]').click();
+  document.querySelector('[data-group-body="calibration"]').closest('details').open = true;
+  document.querySelector('[data-group-body="gyro"]').closest('details').open = true;
+  const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 80)));
+  await frame();
+  const cells = (part) => [...document.querySelectorAll(
+    '[data-field-key="calib.gyro"] [data-cal-part=' + part + ']')].map(i => i.value);
+  const sel = () => document.querySelector('[data-field-key="gyroRange.lsm6dsv"] select');
+  const setRange = async (v) => {
+    sel().value = v; sel().dispatchEvent(new Event('change', { bubbles: true })); await frame();
+  };
+  const box = document.querySelector(
+    '[data-field-key="calib.gyro"] [data-cal-part=offset][data-cal-index="0"]');
+  box.value = '555';
+  box.dispatchEvent(new Event('change', { bubbles: true }));
+  await frame();
+  const confirm = window.confirm;
+  window.confirm = () => true;
+  const clean = () => !document.querySelector('[data-field-key="calib.gyro"]').classList.contains('dirty');
+  try {
+    document.getElementById('btnApply').click();
+    // Applied once the re-read has made the typed block the sensor's own.
+    for (let i = 0; i < 150 && !(clean() && cells('offset')[0] === '555'); i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+  } finally { window.confirm = confirm; }
+  const stored = { off: cells('offset'), sens: cells('sens'), clean: clean() };
+  await setRange('4');
+  const away = { off: cells('offset'), sens: cells('sens') };
+  await setRange('1');
+  const back = { off: cells('offset'), sens: cells('sens'),
+                 dirty: document.querySelector('[data-field-key="calib.gyro"]').classList.contains('dirty') };
+  return { stored, away, back };
+`);
+check(
+  "with no dump, a range set back to the sensor's own gets the sensor's own block back, not the default",
+  noDump.stored.off[0] === "555" &&
+    noDump.stored.clean &&
+    noDump.away.off.join(",") === "0,0,0" &&
+    noDump.away.sens.join(",") === "14,14,14" &&
+    noDump.back.off[0] === "555" &&
+    noDump.back.sens.join(",") === "114,114,114" &&
+    !noDump.back.dirty,
+  `stored offset ${noDump.stored.off[0]}; at 2000 dps ${noDump.away.off[0]}/${noDump.away.sens[0]}; back at 250 dps ${noDump.back.off[0]}/${noDump.back.sens[0]}, ${noDump.back.dirty ? "dirty" : "clean"}`,
 );
 
 // ===========================================================================
