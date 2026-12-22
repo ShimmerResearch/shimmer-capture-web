@@ -1021,6 +1021,24 @@ export class WasmCore {
     if820UpdateAvailable(banner, latest) {
         return this.withText(banner, (b) => this.withText(latest, (l) => this.x.shimmer_host_core_if820_update_available(b, l)));
     }
+    if820UnsupportedReasonFor(p, testBuild) {
+        return this.x.shimmer_host_core_if820_unsupported_reason_for(p, testBuild ? 1 : 0);
+    }
+    if820UnsupportedFor(p, testBuild) {
+        return this.text(this.x.shimmer_host_core_if820_unsupported_for(p, testBuild ? 1 : 0));
+    }
+    if820ModuleBuild(p, banner) {
+        return this.withText(banner, (b) => this.text(this.x.shimmer_host_core_if820_module_build(p, b)));
+    }
+    if820UpdateOffered(banner, version, build, replaces) {
+        return this.withText(banner, (b) => this.withText(version, (v) => this.withText(build, (u) => this.withText(replaces, (r) => this.x.shimmer_host_core_if820_update_offered(b, v, u, r)))));
+    }
+    if820UpdateInstalled(banner, version, build) {
+        return this.withText(banner, (b) => this.withText(version, (v) => this.withText(build, (u) => this.x.shimmer_host_core_if820_update_installed(b, v, u))));
+    }
+    logandstreamBluetoothModuleLabel(p, text) {
+        return this.withText(text, (t) => this.text(this.x.shimmer_host_core_logandstream_bluetooth_module_label(p, t)));
+    }
     // --- Reconnecting after a lost link (ABI 33) ---------------------------------------------------
     reconnectorNew(nowMs) {
         return this.x.shimmer_host_core_reconnector_new(BigInt(nowMs));
@@ -1104,6 +1122,9 @@ export class WasmCore {
     }
     logandstreamDockReadBluetoothModuleVersion(d, monotonicMs, wallMs) {
         return this.x.shimmer_host_core_logandstream_dock_read_bluetooth_module_version(d, BigInt(monotonicMs), BigInt(wallMs));
+    }
+    logandstreamDockBluetoothModuleLabel(d, text) {
+        return this.withText(text, (t) => this.text(this.x.shimmer_host_core_logandstream_dock_bluetooth_module_label(d, t)));
     }
     logandstreamDockStartFactoryTest(d, suite, monotonicMs, wallMs) {
         return this.x.shimmer_host_core_logandstream_dock_start_factory_test(d, suite, BigInt(monotonicMs), BigInt(wallMs));
