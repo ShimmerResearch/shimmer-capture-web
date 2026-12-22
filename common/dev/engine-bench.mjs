@@ -110,7 +110,7 @@ async function pageConnectSequence(client, crc) {
   /* As the calibration tab does at connect (calibration-editor.js,
      pushDumpToClient): the dump read off the link is adopted, so the stream
      is calibrated with the sensor's own numbers. shimmer-host-core's handshake
-     reads and applies it itself; its readCalibDump is a gap. */
+     reads and applies it itself, so there applyCalibDump changes nothing. */
   const dump = await client.readCalibDump?.().catch(() => null);
   if (dump?.dump) client.applyCalibDump?.(dump.dump);
   await client.readPressureCalibration?.().catch(() => null);

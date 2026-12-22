@@ -174,18 +174,8 @@ export function hostCoreGapNote(member, why) {
  * reported before anything calls them. */
 export const GAPS = Object.freeze({
   library: {
-    readCalibDump:
-      "the C ABI on main reads the calibrations (parsed) but not the dump's bytes",
-    writeCalibDump:
-      "the C ABI on main writes one sensor's calibration, not a dump",
     updateBtModuleFirmware:
       "the library on this page has no ShimmerSession.updateModule, or no Web Bluetooth update channel (its /web BleLink)",
-    setRtcTime:
-      "the library sets the device's clock to this host's now, not to a given time",
-    "status bytes":
-      "the library reports the status's flags, not the bytes they came from (the page logs them)",
-    "status pushed":
-      "a STATUS event does not say whether the firmware pushed it or the library's 5 s keep-alive read asked for it",
   },
   adapter: {},
   /* Reached through the session's internal step on a library before ABI 26,
@@ -804,14 +794,9 @@ export class HostCoreShimmerClient {
   }
 
   /* The bytes of the last status the device sent, which the page logs: the
-     library's statusBytes (ABI 26). A library without it reports the flags
-     alone, so an empty array, and the gap counted, rather than bytes made up
-     from the flags. */
+     library's statusBytes. Empty before a status. */
   _statusBytes() {
-    const p = this.session?.protocol;
-    if (p && "statusBytes" in p) return p.statusBytes ?? new Uint8Array(0);
-    gap("status bytes", GAPS.library["status bytes"]);
-    return new Uint8Array(0);
+    return this.session?.protocol?.statusBytes ?? new Uint8Array(0);
   }
 
   async getBattery() {
@@ -931,16 +916,9 @@ export class HostCoreShimmerClient {
   }
 
   /** Sets the device's clock to `unixMs`: SET_RWC with that time, as the Java
-   * driver writes one (ABI 27's setRealTimeClock(atMs)). An older library
-   * sets only this host's now, so a time far from it is a gap there. */
+   * driver writes one. */
   async setRtcTime(unixMs) {
-    if (typeof this.session.protocol.setRealTimeClockAt === "function") {
-      await this.session.setRealTimeClock(Math.round(unixMs));
-    } else if (Math.abs(unixMs - Date.now()) > 1000) {
-      throw gap("setRtcTime", GAPS.library.setRtcTime);
-    } else {
-      await this.session.setRealTimeClock();
-    }
+    await this.session.setRealTimeClock(Math.round(unixMs));
     // The stream clock waits for the next clock read (createTimeline).
     this._timeline.forget();
     /* And the clock is set now, whatever the last status said, as the web
@@ -1189,31 +1167,22 @@ export class HostCoreShimmerClient {
 
   /**
    * The device's calibration dump, `{bytes, dump}` as the web SDK gives it.
-   * Read from the device each time, as the web SDK does, where the library
-   * can (ABI 27's readCalibrationDump), except the first time after the
-   * handshake (_handshakeCopiesStale). Otherwise it is the library's
-   * calibrationDump (ABI 26): the dump as the library last read it, at the
-   * handshake or in the read-back after a dump or configuration write.
+   * Read from the device each time, as the web SDK does, except the first
+   * time after the handshake (_handshakeCopiesStale), which is answered from
+   * the dump the handshake read.
    * `dump` is the library's parse of the bytes (parseCalibrationDump, ABI
    * 46), in the web SDK's shape, which the calibration editor renders
    * (calibration-codecs.js, DEV-1802).
    */
   async readCalibDump() {
     const s = this.session;
-    const p = s?.protocol;
-    if (!p || !("calibrationDump" in p)) {
-      throw gap("readCalibDump", GAPS.library.readCalibDump);
-    }
+    if (!s) throw new Error("Not connected");
     /* The handshake read the dump moments ago: the first read after it is
        answered from that, as the first battery and configuration reads are,
        so the connect reads it once, as it does on the web SDK. */
-    const fresh = this._dumpFresh ? p.calibrationDump : null;
+    const fresh = this._dumpFresh ? s.protocol.calibrationDump : null;
     this._dumpFresh = false;
-    const bytes =
-      fresh ??
-      (typeof s.readCalibrationDump === "function"
-        ? await s.readCalibrationDump()
-        : p.calibrationDump);
+    const bytes = fresh ?? (await s.readCalibrationDump());
     if (!bytes) {
       throw new Error(
         "the device gave no calibration dump: none was read, or its length is unusable (an erased dump)",
@@ -1225,16 +1194,14 @@ export class HostCoreShimmerClient {
 
   /**
    * Writes a whole calibration dump through the library's
-   * writeCalibrationDump (ABI 26): chunks of 128 bytes from offset 0, then the
+   * writeCalibrationDump: chunks of 128 bytes from offset 0, then the
    * dump and the configuration read back. The firmware applies a dump once
    * its last chunk is in (log-and-stream-common ShimCalib_ramWrite), so no
    * UPD_CALIB_DUMP follows: `opts.update` changes nothing here.
    */
   async writeCalibDump(bytes) {
     const s = this.session;
-    if (typeof s?.writeCalibrationDump !== "function") {
-      throw gap("writeCalibDump", GAPS.library.writeCalibDump);
-    }
+    if (!s) throw new Error("Not connected");
     this._handshakeCopiesStale();
     const r = await s.writeCalibrationDump(new Uint8Array(bytes));
     if (!r.complete) {
@@ -1867,10 +1834,8 @@ export class HostCoreShimmerClient {
          answer to getStatus, which goes to its own caller. The library reads
          the status every 5 s while READY, to keep the link awake (the Java
          driver's TIMER_READ_STATUS_PERIOD), and says which statuses were
-         pushed (statusPushed, ABI 26). A library that cannot say leaves the
-         change alone to go by. */
-      const p = this.session.protocol;
-      const pushed = "statusPushed" in p ? p.statusPushed : null;
+         pushed (statusPushed). */
+      const pushed = this.session.protocol.statusPushed;
       const key = JSON.stringify(status);
       const changed =
         this._lastStatusKey !== undefined && key !== this._lastStatusKey;
