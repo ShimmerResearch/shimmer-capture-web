@@ -10,10 +10,7 @@
  *
  * The library's dock session answers through the same calls as its Bluetooth
  * session: the configuration read again, the expansion board memory, the SR
- * number, the clock set and the factory test with its report and cancel. With
- * an older library that lacks them, the reads and writes go through its own
- * request step instead, which is private in TypeScript and a plain method in
- * the built JavaScript, and each use is counted as a gap (`GAPS.session`).
+ * number, the clock set and the factory test with its report and cancel.
  */
 
 import { TransportLink } from "./transport-link.js";
@@ -69,7 +66,6 @@ export class HostCoreDockClient {
     this._batteryFresh = false;
     this._factoryTest = null;
     this._closing = false;
-    this._memory = null;
   }
 
   get device() {
@@ -79,7 +75,7 @@ export class HostCoreDockClient {
   // --- The link --------------------------------------------------------------------------------
 
   async connect() {
-    const { DockSession, EventType } = this._api;
+    const { DockSession } = this._api;
     if (typeof DockSession !== "function") {
       throw new HostCoreGapError(
         "USB link",
@@ -88,11 +84,6 @@ export class HostCoreDockClient {
     }
     const link = new TransportLink(this.transport, { description: "USB" });
     this.session = new DockSession(this._core.lib, link, {
-      onEvent: (e) => {
-        if (e.type === EventType.EXPANSION_BOARD_MEMORY) {
-          this._memory = e.bytes ?? null;
-        }
-      },
       onEnded: (reason) => this._onEnded(reason),
     });
     /* The page leaves the device's clock alone unless its user presses "Set
@@ -166,13 +157,11 @@ export class HostCoreDockClient {
    * write is refused or does not read back as written.
    */
   async writeExpansionBoard(board) {
-    const args = [board.boardId, board.boardRev, board.specialRev ?? 0];
-    const r =
-      typeof this.session?.writeExpansionBoard === "function"
-        ? await this.session.writeExpansionBoard(...args)
-        : await this._request("the SR number write", () =>
-            this.session.protocol.writeExpansionBoard(...args),
-          );
+    const r = await this._open().writeExpansionBoard(
+      board.boardId,
+      board.boardRev,
+      board.specialRev ?? 0,
+    );
     if (!r.complete) throw new Error(r.message);
     const readBack = this._board(this._identity());
     if (this.identity)
@@ -264,17 +253,10 @@ export class HostCoreDockClient {
    * write (which the library reads back), is answered from that read. */
   async readInfoMemBytes() {
     if (!this._configFresh) {
-      if (typeof this.session?.readConfigurationMemory === "function") {
-        const length = this.session.configuration.length;
-        this._configFresh = false;
-        return Uint8Array.from(
-          await this.session.readConfigurationMemory(0, length),
-        );
-      }
-      const r = await this._request("the configuration read", () =>
-        this.session.protocol.readConfiguration(),
+      const s = this._open();
+      return Uint8Array.from(
+        await s.readConfigurationMemory(0, s.configuration.length),
       );
-      if (!r.complete) throw new Error(r.message);
     }
     this._configFresh = false;
     return Uint8Array.from(this.session.configuration);
@@ -336,17 +318,9 @@ export class HostCoreDockClient {
         "Daughter-card mem read must be 1..128 bytes within 0..2031.",
       );
     }
-    if (typeof this.session?.readExpansionBoardMemory === "function") {
-      return Uint8Array.from(
-        await this.session.readExpansionBoardMemory(address, size),
-      );
-    }
-    this._memory = null;
-    const r = await this._request("the expansion board memory read", () =>
-      this.session.protocol.readExpansionBoardMemory(address, size),
+    return Uint8Array.from(
+      await this._open().readExpansionBoardMemory(address, size),
     );
-    if (!r.complete) throw new Error(r.message);
-    return Uint8Array.from(this._memory ?? []);
   }
 
   /** Writes expansion board memory at a host offset, as the web SDK's
@@ -366,13 +340,10 @@ export class HostCoreDockClient {
         "Daughter-card mem write must be 1..128 bytes within 0..2031.",
       );
     }
-    const bytes = Uint8Array.from(data);
-    const r =
-      typeof this.session?.writeExpansionBoardMemory === "function"
-        ? await this.session.writeExpansionBoardMemory(address, bytes)
-        : await this._request("the expansion board memory write", () =>
-            this.session.protocol.writeExpansionBoardMemory(address, bytes),
-          );
+    const r = await this._open().writeExpansionBoardMemory(
+      address,
+      Uint8Array.from(data),
+    );
     if (!r.complete) throw new Error(r.message);
     this._status(
       `Daughter-card mem write ACKed (${data.length}B @ ${address})`,
@@ -392,29 +363,21 @@ export class HostCoreDockClient {
    * over Bluetooth: the sensor finishes its report, and calls made meanwhile
    * wait for it (`whenFactoryTestIdle`). `opts.timeoutMs` stops it the same
    * way and rejects as a timeout; a refused or unanswered run rejects with the
-   * panel's reason (DEV-1808). An older library, whose dock session takes no
-   * options, cannot stop the wait.
+   * panel's reason (DEV-1808).
    */
   async runFactoryTest(type, opts = {}) {
     const problem = factoryTestSuiteProblem(this._identity(), type);
     if (problem) throw new Error(`the factory test was not run: ${problem}`);
-    const s = this.session;
-    const takesOptions = typeof s.whenFactoryTestIdle === "function";
-    if (opts.signal && !takesOptions) {
-      hostCoreGapNote(
-        "dock factory test cancel",
-        "the library's dock session has no cancel for the factory test",
-      );
-    }
     let delivered = false;
     const onText = (text) => {
       delivered = true;
       opts.onChunk?.(text, text);
     };
     const deadline = factoryTestDeadline(opts);
-    const run = takesOptions
-      ? s.factoryTest(type, { onText, signal: deadline.signal })
-      : s.factoryTest(type);
+    const run = this.session.factoryTest(type, {
+      onText,
+      signal: deadline.signal,
+    });
     this._factoryTest = run.catch(() => {});
     this.onFactoryTestStateChange?.("running");
     try {
@@ -446,9 +409,7 @@ export class HostCoreDockClient {
 
   async whenFactoryTestIdle() {
     await this._factoryTest;
-    if (typeof this.session?.whenFactoryTestIdle === "function") {
-      await this.session.whenFactoryTestIdle();
-    }
+    await this.session?.whenFactoryTestIdle();
   }
 
   // --- Internals -------------------------------------------------------------------------------
@@ -471,24 +432,10 @@ export class HostCoreDockClient {
     };
   }
 
-  /** One of the protocol's requests through the session's own request step,
-   * which resolves with its DOCK_RESULT (`GAPS.session`). */
-  _request(what, call) {
-    const s = this.session;
-    if (!s) return Promise.reject(new Error("not connected"));
-    if (typeof s.request !== "function") {
-      return Promise.reject(
-        new HostCoreGapError(
-          what,
-          "the library's dock session has no request step",
-        ),
-      );
-    }
-    hostCoreGapNote(
-      `dock: ${what}`,
-      "the library's DockSession has no promise for it; its private request step is used",
-    );
-    return s.request(call);
+  /** The session, for a call that needs one. */
+  _open() {
+    if (!this.session) throw new Error("not connected");
+    return this.session;
   }
 
   _onEnded(reason) {

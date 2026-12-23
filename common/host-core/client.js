@@ -15,11 +15,6 @@
  *    answer. Several of the page's reads (versions, MAC, board, battery,
  *    status, configuration) are answered from the library's handshake, which
  *    has already read them, rather than asked of the device again.
- *  - **Through the session's internals:** the protocol has the call
- *    (`setCrcMode`, `startStreamingAndLogging`, memory by address, the SR
- *    number) but `ShimmerSession` has no promise for it, so this drives the
- *    session's own `step` with the result it waits for. Each is a gap in the
- *    TypeScript binding's session, listed in `GAPS.session`.
  *  - **Gaps:** nothing in the library, or nothing this adapter maps yet. They
  *    throw a `HostCoreGapError` saying so, and are counted in
  *    `hostCoreGaps()`, so the page shows what does not work rather than
@@ -178,19 +173,6 @@ export const GAPS = Object.freeze({
       "the library on this page has no ShimmerSession.updateModule, or no Web Bluetooth update channel (its /web BleLink)",
   },
   adapter: {},
-  /* Reached through the session's internal step on a library before ABI 26,
-     whose session has public promises for them; writeConfigurationMemory has
-     none yet. */
-  session: [
-    "setCrcMode",
-    "startStreamingAndLogging",
-    "stopStreamingAndLogging",
-    "readConfigurationMemory",
-    "readExpansionBoardMemory",
-    "writeExpansionBoardMemory",
-    "writeExpansionBoard",
-    "writeConfigurationMemory",
-  ],
 });
 
 /** One of the library's SD entries as the web SDK's SdDirEntry: the FAT date
@@ -251,7 +233,6 @@ const EXG_SENSORS = new Set([
 /** How long the link is left quiet after an SD abort (see sdAbortTransfer). */
 const SD_ABORT_QUIET_MS = 250;
 const TICKS_PER_MS = 32.768;
-const STEP_MS = 10000;
 
 /** The web SDK's charging-status names, by the status byte's top bits. */
 function chargingStatusName(byte) {
@@ -427,7 +408,6 @@ export class HostCoreShimmerClient {
     this._configFresh = false;
     this._batteryFresh = false;
     this._handshakeCopiesStale();
-    this._factoryTest = null;
     this._closing = false;
     /* The page's link CRC, which the handshake turns on itself (ABI 28), so
        that the page's SET_CRC straight after it is not a second one, and "off"
@@ -590,13 +570,11 @@ export class HostCoreShimmerClient {
 
   async inquiry() {
     const s = this.session;
-    /* A library with a re-inquiry sends INQUIRY again, except for the first
-       call after the handshake, which inquired moments ago. Otherwise this
-       answers from the inquiry the handshake, or the last configuration
-       write, made. */
+    /* Sends INQUIRY again, except for the first call after the handshake,
+       which inquired moments ago. */
     const fresh = this._inquiryFresh;
     this._inquiryFresh = false;
-    if (!fresh && typeof s.inquire === "function") await s.inquire();
+    if (!fresh) await s.inquire();
     const fb = this._frameBuilder();
     const p = s.protocol;
     const packet = /packet size (\d+)/.exec(s.identity ?? "");
@@ -643,53 +621,17 @@ export class HostCoreShimmerClient {
   async startStreamingAndLogging() {
     this._handshakeCopiesStale();
     this._frameBuilder().resetTimeline();
-    if (typeof this.session.startStreamingAndLogging === "function") {
-      // ABI 26's session: resolves once STREAMING, rejects with a refusal's
-      // message at once.
-      try {
-        await this.session.startStreamingAndLogging();
-      } catch (e) {
-        throw this._logStartError("START_SDBT", e?.message);
-      }
-      return;
+    // Resolves once STREAMING, rejects with a refusal's message at once.
+    try {
+      await this.session.startStreamingAndLogging();
+    } catch (e) {
+      throw this._logStartError("START_SDBT", e?.message);
     }
-    const { State, EventType } = this._api;
-    /* Started once STREAMING; refused (NACK) with a LOGGING_RESULT that is
-       not complete, the device staying READY. */
-    const refused = await this._step(
-      () =>
-        this.session.wait(
-          STEP_MS,
-          "the stream and log to start",
-          (event, resolve) => {
-            if (
-              event?.type === EventType.LOGGING_RESULT &&
-              event.values?.[0] === 0
-            ) {
-              resolve(event);
-              return true;
-            }
-            if (this.session.state !== State.STREAMING) return false;
-            resolve(null);
-            return true;
-          },
-        ),
-      () => this.session.protocol.startStreamingAndLogging(),
-    );
-    if (refused) throw this._logStartError("START_SDBT", refused.message);
   }
 
   async stopStreamingAndLogging() {
     this._handshakeCopiesStale();
-    if (typeof this.session.stopStreamingAndLogging === "function") {
-      await this.session.stopStreamingAndLogging();
-      return;
-    }
-    const { State } = this._api;
-    await this._step(
-      () => this._waitForState([State.READY], "the stream and log to stop"),
-      () => this.session.protocol.stopStreamingAndLogging(),
-    );
+    await this.session.stopStreamingAndLogging();
   }
 
   async startLogging() {
@@ -739,18 +681,8 @@ export class HostCoreShimmerClient {
     const fresh = this._crcFresh;
     this._crcFresh = false;
     if (fresh && this.crcMode === mode) return;
-    if (typeof this.session.setCrcMode === "function") {
-      const r = await this.session.setCrcMode(mode);
-      if (!r.complete) throw new Error(r.message || "the CRC mode was refused");
-      return;
-    }
-    const { EventType } = this._api;
-    const r = await this._step(
-      () => this._waitForEvent(EventType.COMMAND_RESULT, "the link CRC"),
-      () => this.session.protocol.setCrcMode(mode),
-    );
-    if (r.values?.[0] === 0)
-      throw new Error(r.message || "the CRC mode was refused");
+    const r = await this.session.setCrcMode(mode);
+    if (!r.complete) throw new Error(r.message || "the CRC mode was refused");
   }
 
   async runDataRateTest(durationMs = 5000, onProgress) {
@@ -947,17 +879,9 @@ export class HostCoreShimmerClient {
    * configuration write is (the library's writeConfigurationMemory). */
   async writeInfoMem(address, data) {
     this._handshakeCopiesStale();
-    const { EventType } = this._api;
-    const r = await this._step(
-      () =>
-        this._waitForEvent(
-          EventType.CONFIGURATION_RESULT,
-          "the configuration write",
-        ),
-      () => this.session.protocol.writeConfigurationMemory(address, data),
-    );
+    const r = await this.session.writeConfigurationMemory(address, data);
     this._framesFor = null;
-    if (r.values?.[0] === 0)
+    if (!r.complete)
       throw new Error(r.message || "the configuration write was not complete");
     this._warnIfStaleLnAccel();
   }
@@ -965,19 +889,7 @@ export class HostCoreShimmerClient {
   /** `length` bytes of the configuration memory from `address`, read from the
    * device (GET_INFOMEM), as the raw byte log's long-reply check reads them. */
   async readInfoMem(address, length) {
-    if (typeof this.session.readConfigurationMemory === "function") {
-      return this.session.readConfigurationMemory(address, length);
-    }
-    const { EventType } = this._api;
-    const r = await this._step(
-      () =>
-        this._waitForEvent(EventType.COMMAND_RESULT, "the configuration read"),
-      () => this.session.protocol.readConfigurationMemory(address, length),
-    );
-    const m = this.session.protocol.memoryRead;
-    if (r.values?.[0] === 0 || !m)
-      throw new Error(r.message || "the configuration read failed");
-    return m.bytes.slice();
+    return this.session.readConfigurationMemory(address, length);
   }
 
   /**
@@ -1103,63 +1015,23 @@ export class HostCoreShimmerClient {
   }
 
   async readDaughterCardMem(offset, length) {
-    if (typeof this.session.readExpansionBoardMemory === "function") {
-      return this.session.readExpansionBoardMemory(offset, length);
-    }
-    const { EventType } = this._api;
-    const r = await this._step(
-      () =>
-        this._waitForEvent(
-          EventType.COMMAND_RESULT,
-          "the expansion board read",
-        ),
-      () => this.session.protocol.readExpansionBoardMemory(offset, length),
-    );
-    const m = this.session.protocol.memoryRead;
-    if (r.values?.[0] === 0 || !m)
-      throw new Error(r.message || "the expansion board read failed");
-    return m.bytes.slice();
+    return this.session.readExpansionBoardMemory(offset, length);
   }
 
   async writeDaughterCardMem(offset, data) {
-    const s = this.session;
-    if (typeof s.writeExpansionBoardMemory === "function") {
-      const r = await s.writeExpansionBoardMemory(offset, data);
-      if (!r.complete)
-        throw new Error(r.message || "the expansion board write was refused");
-      return;
-    }
-    const { EventType } = this._api;
-    const r = await this._step(
-      () =>
-        this._waitForEvent(
-          EventType.COMMAND_RESULT,
-          "the expansion board write",
-        ),
-      () => s.protocol.writeExpansionBoardMemory(offset, data),
-    );
-    if (r.values?.[0] === 0)
+    const r = await this.session.writeExpansionBoardMemory(offset, data);
+    if (!r.complete)
       throw new Error(r.message || "the expansion board write was refused");
   }
 
   async writeSrBoard(board) {
-    const s = this.session;
-    const args = [board.boardId, board.boardRev, board.specialRev ?? 0];
-    let complete;
-    let message;
-    if (typeof s.writeExpansionBoard === "function") {
-      ({ complete, message } = await s.writeExpansionBoard(...args));
-    } else {
-      const { EventType } = this._api;
-      const r = await this._step(
-        () =>
-          this._waitForEvent(EventType.COMMAND_RESULT, "the SR number write"),
-        () => s.protocol.writeExpansionBoard(...args),
-      );
-      complete = r.values?.[0] !== 0;
-      message = r.message;
-    }
-    if (!complete) throw new Error(message || "the SR number was not written");
+    const r = await this.session.writeExpansionBoard(
+      board.boardId,
+      board.boardRev,
+      board.specialRev ?? 0,
+    );
+    if (!r.complete)
+      throw new Error(r.message || "the SR number was not written");
     return this.readSrBoard();
   }
 
@@ -1476,69 +1348,37 @@ export class HostCoreShimmerClient {
    * printing, the library swallows the rest, and `whenFactoryTestIdle()`
    * resolves once it is READY again. `opts.timeoutMs` stops it the same way
    * and rejects as a timeout; a refused or unanswered run rejects with the
-   * panel's reason (DEV-1808). An older library gives the report in one
-   * piece at the end, and cannot stop waiting.
+   * panel's reason (DEV-1808).
    */
   async runFactoryTest(type, opts = {}) {
-    const { EventType } = this._api;
     const problem = factoryTestSuiteProblem(this._identity(), type);
     if (problem) throw new Error(`the factory test was not run: ${problem}`);
-    if (EventType.FACTORY_TEST_REPORT_TEXT !== undefined) {
-      let aggregate = "";
-      const deadline = factoryTestDeadline(opts);
-      try {
-        const r = await this.session.factoryTest(type, {
-          onText: (text) => {
-            aggregate += text;
-            opts.onChunk?.(text, aggregate);
-          },
-          signal: deadline.signal,
-        });
-        const notRun = factoryTestOutcomeError(this._api, r);
-        if (notRun) throw notRun;
-        return r.report;
-      } catch (e) {
-        if (deadline.timedOut) throw deadline.error();
-        if (opts.signal?.aborted) {
-          throw new DOMException(
-            "the factory test was cancelled",
-            "AbortError",
-          );
-        }
-        throw e;
-      } finally {
-        deadline.done();
-      }
-    }
-    let seen = "";
-    const off = this._listen((e) => {
-      if (e.type === EventType.FACTORY_TEST_RESULT && e.factoryTest?.report) {
-        const text = e.factoryTest.report;
-        if (text.length > seen.length) {
-          opts.onChunk?.(text.slice(seen.length), text);
-          seen = text;
-        }
-      }
-    });
-    const run = this.session.factoryTest(type);
-    this._factoryTest = run.catch(() => {});
+    let aggregate = "";
+    const deadline = factoryTestDeadline(opts);
     try {
-      const r = await run;
+      const r = await this.session.factoryTest(type, {
+        onText: (text) => {
+          aggregate += text;
+          opts.onChunk?.(text, aggregate);
+        },
+        signal: deadline.signal,
+      });
       const notRun = factoryTestOutcomeError(this._api, r);
       if (notRun) throw notRun;
       return r.report;
+    } catch (e) {
+      if (deadline.timedOut) throw deadline.error();
+      if (opts.signal?.aborted) {
+        throw new DOMException("the factory test was cancelled", "AbortError");
+      }
+      throw e;
     } finally {
-      off();
-      this._factoryTest = null;
+      deadline.done();
     }
   }
 
   async whenFactoryTestIdle() {
-    if (typeof this.session?.whenFactoryTestIdle === "function") {
-      await this.session.whenFactoryTestIdle();
-      return;
-    }
-    await this._factoryTest;
+    await this.session?.whenFactoryTestIdle();
   }
 
   // --- The Bluetooth module update -------------------------------------------------------------
@@ -1731,8 +1571,8 @@ export class HostCoreShimmerClient {
 
   /* The library refuses an update while any call is under way; the web SDK
      queues it behind them instead. So wait, a while, for the session's calls
-     to end. Its waiters are private in TypeScript, a plain Set in the built
-     JavaScript (GAPS.session's kind). */
+     to end. The session has no call for that. Its waiters are private in
+     TypeScript, a plain Set in the built JavaScript. */
   async _whenSessionCallsEnd(ms) {
     const waiters = this.session?.waiters;
     if (!(waiters instanceof Set)) return;
@@ -1878,20 +1718,5 @@ export class HostCoreShimmerClient {
   _listen(fn) {
     (this._listeners ??= new Set()).add(fn);
     return () => this._listeners.delete(fn);
-  }
-
-  /* ShimmerSession has no promise for some of the protocol's calls; these use
-     its own step and waits, which are private in TypeScript but plain methods
-     in the built JavaScript. A gap in the binding's session: GAPS.session. */
-  _step(waitFor, call) {
-    return this.session.step(waitFor, call);
-  }
-
-  _waitForState(states, what) {
-    return this.session.waitForState(states, STEP_MS, what);
-  }
-
-  _waitForEvent(type, what) {
-    return this.session.waitForEvent(type, STEP_MS, what, (e) => e);
   }
 }
