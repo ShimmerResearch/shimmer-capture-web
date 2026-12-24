@@ -173,6 +173,11 @@ that was running starts again:
   Disconnect, which reads Cancel meanwhile. Each try has 30 s; on Windows a
   BLE connect to a sensor out of range can otherwise wait forever. The connect
   buttons are held meanwhile.
+- **On Windows it can take longer over BLE.** Windows sometimes opens a dropped
+  link again by itself and holds it. The page then waits for that link to end:
+  mostly a few seconds, and close to a minute at worst on a paired sensor
+  (DEV-1848, DEV-1878). A Connect soon after your own Disconnect waits in the
+  same way.
 - **What comes back.** The page runs its usual connect sequence, then restarts
   the stream. The firmware stops the stream when the link drops but keeps an SD
   log going, so a stream with SD logging comes back as a plain stream while the
